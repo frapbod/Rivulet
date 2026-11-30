@@ -141,7 +141,7 @@ final class JellyfinPhotoMapperTests: XCTestCase {
     func test_photosType_isAPhotoLibrary_withoutAProbe() async throws {
         let kinds = try await libraryKinds("photos")
         XCTAssertEqual(kinds, [.photos])
-        XCTAssertEqual(server.requests.count, 1)
+        XCTAssertEqual(server.requests.compactMap { $0.url?.path }.sorted(), ["/UserViews", "/Users/Me"].sorted())
     }
 
     // Invented values, in the list shape: EXIF and GPS come without `fields`.
