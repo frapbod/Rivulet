@@ -47,6 +47,11 @@ final class MacPlexPlayback: ObservableObject {
     private var nextTask: Task<Void, Never>?
     /// The outgoing item has reported stopped and the next one is being prepared: it must not reopen.
     private var switchingItem = false
+    private var immediateTransitionInFlight = false
+    private var immediateAttempted = false
+    private var immediateGeneration = 0
+    private var immediateTransitionCommitted = false
+    @Published private(set) var suppressAutomaticChrome = false
     private var reloadTask: Task<Void, Never>?
     private var longStallTask: Task<Void, Never>?
     private var transcodeStartWatch: Task<Void, Never>?
@@ -690,7 +695,11 @@ final class MacPlexPlayback: ObservableObject {
         player.$pendingSeekTarget
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.stallTracker.noteSeekOrLoad(at: .now) }
+            .sink { [weak self] target in
+                guard let self else { return }
+                self.stallTracker.noteSeekOrLoad(at: .now)
+                if target != nil, self.immediateTransitionInFlight { self.cancelImmediateTransition() }
+            }
             .store(in: &cancellables)
 
         player.$isStarting.combineLatest(player.$pendingSeekTarget)
@@ -714,9 +723,16 @@ final class MacPlexPlayback: ObservableObject {
         guard serverStopReason == nil, !ended else { return }
         switch state {
         case .playing:
+            if immediateTransitionCommitted {
+                immediateTransitionCommitted = false
+                suppressAutomaticChrome = false
+            }
             playbackStart.didPlay()
             report("playing")
         case .paused, .loading:
+            if state == .paused, player.state == .paused, immediateTransitionInFlight {
+                cancelImmediateTransition()
+            }
             guard !reportedStopped, let timelineState = heartbeatState else {
                 timeline.transportChanged(.other)
                 return
@@ -728,6 +744,12 @@ final class MacPlexPlayback: ObservableObject {
             if isPlayingCinemaExtra {
                 advanceCinemaExtras()
             } else if !WatchTogetherClient.shared.blocksLocalAdvance(self) {
+                if AutoplayCountdown.current == .immediate, request.item.type == "episode" {
+                    // The end of the file gets its own attempt, even after a failed one at the credits.
+                    if !immediateTransitionInFlight { immediateAttempted = false }
+                    advanceImmediately()
+                    return
+                }
                 // A guest waits on the last frame: the host decides what follows.
                 if upNextCountdown == nil { startUpNextCountdown() }
                 // Nothing next: return to the page instead of the engine's cleared (black) frame.
@@ -759,6 +781,15 @@ final class MacPlexPlayback: ObservableObject {
         if !player.isStarting { evaluateAutoSkip(at: time) }
         guard player.state == .playing, !player.isStalled else { return }
         timeline.tick(time)
+        if let boundary = immediateCreditsBoundary, time < boundary {
+            immediateAttempted = false
+        }
+        if request.item.type == "episode", AutoplayCountdown.current == .immediate,
+           CreditsBehavior.current().showsUpNextAtCredits,
+           let credits = PlexPlaybackMarkers.upNextCredits(request.markers, duration: player.duration),
+           time >= credits.startTimeSeconds {
+            advanceImmediately()
+        }
         updateCountdownBeforeEnd()
     }
 
@@ -787,7 +818,7 @@ final class MacPlexPlayback: ObservableObject {
 
     /// Stopped, then a scrobble when the viewer got past the watched ceiling.
     @discardableResult
-    private func finishItem(at time: TimeInterval) -> Task<Void, Never>? {
+    private func finishItem(at time: TimeInterval, forceWatched: Bool = false) -> Task<Void, Never>? {
         guard !isPlayingCinemaExtra else { return nil }
         guard !reportedStopped, playbackStart.itemHasPlayed else { return playbackReports.tail }
         let request = request
@@ -795,7 +826,7 @@ final class MacPlexPlayback: ObservableObject {
         let time = reportPosition.resolve(time, isLoading: player.state == .loading,
                                           isStarting: player.isStarting, hasStarted: playbackStart.streamHasPlayed)
         let runtime = player.duration > 0 ? player.duration : request.item.durationSeconds
-        let watched = (WatchProgressPolicy.progress(offsetSeconds: time, runtimeSeconds: runtime) ?? 0)
+        let watched = forceWatched || (WatchProgressPolicy.progress(offsetSeconds: time, runtimeSeconds: runtime) ?? 0)
             >= WatchProgressPolicy.completionThreshold
         guard timeline.stop(at: time) != nil else { return playbackReports.tail }
         return playbackReports.enqueue {
@@ -861,6 +892,7 @@ final class MacPlexPlayback: ObservableObject {
     /// Near the end: inside the credits marker, or the last 30 s. The other choices play the
     /// credits out and open it one countdown before the end, so autoplay lands at the end (#592).
     var isNearEnd: Bool {
+        if request.item.type == "episode", AutoplayCountdown.current == .immediate { return false }
         if player.state == .ended { return true }
         let duration = player.duration
         guard CreditsBehavior.current().showsUpNextAtCredits else {
@@ -870,14 +902,22 @@ final class MacPlexPlayback: ObservableObject {
         return duration > 60 && player.currentTime >= duration - 30
     }
 
+    /// Immediate applies to episodes only; other playlist items keep the five-second countdown.
+    private var autoplayCountdownSeconds: Int? {
+        let choice = AutoplayCountdown.current
+        if choice == .immediate, request.item.type != "episode" { return AutoplayCountdown.fiveSeconds.rawValue }
+        return choice.seconds
+    }
+
     /// Credits play out and the countdown is on: Up Next and its countdown start before the end.
     private var opensUpNextBeforeEnd: Bool {
-        let countdown = TimeInterval(AutoplayCountdown.current.rawValue), duration = player.duration
+        let countdown = TimeInterval(autoplayCountdownSeconds ?? 0), duration = player.duration
         return countdown > 0 && duration > 60 && player.currentTime >= duration - countdown
     }
 
     private func lookUpNextEpisode() {
         nextLookupTask?.cancel()
+        nextLookupTask = nil
         if let queue {
             nextEpisode = queue.next
             return
@@ -904,8 +944,8 @@ final class MacPlexPlayback: ObservableObject {
     }
 
     private func startUpNextCountdown() {
-        let seconds = AutoplayCountdown.current.rawValue
-        guard nextEpisode != nil, !upNextDismissed, seconds > 0,
+        guard let seconds = autoplayCountdownSeconds,
+              nextEpisode != nil, !upNextDismissed,
               AutoplayLimit.current.allowsAutoplay(afterEpisodesInARow: episodesInARow) else { return }
         countdownTask?.cancel()
         upNextCountdown = seconds
@@ -917,6 +957,76 @@ final class MacPlexPlayback: ObservableObject {
             }
             guard !Task.isCancelled, let self, let next = self.nextEpisode else { return }
             self.switchItem(to: next, queueIndex: self.queue.map { $0.index + 1 }, autoplayed: true)
+        }
+    }
+
+    private var immediateCreditsBoundary: TimeInterval? {
+        guard request.item.type == "episode", CreditsBehavior.current().showsUpNextAtCredits else { return nil }
+        return PlexPlaybackMarkers.upNextCredits(request.markers, duration: player.duration)?.startTimeSeconds
+    }
+
+    private var immediateBoundaryReached: Bool {
+        guard AutoplayCountdown.current == .immediate, player.pendingSeekTarget == nil else { return false }
+        if player.state == .ended { return true }
+        guard player.state == .playing, let boundary = immediateCreditsBoundary else { return false }
+        return player.currentTime >= boundary
+    }
+
+    /// The user asked for the controls (pointer, play or pause): an autoplayed start stops hiding them.
+    func releaseAutomaticChrome() {
+        guard suppressAutomaticChrome, immediateTransitionCommitted else { return }
+        immediateTransitionCommitted = false
+        suppressAutomaticChrome = false
+    }
+
+    private func cancelImmediateTransition() {
+        immediateGeneration += 1
+        if immediateTransitionInFlight {
+            nextTask?.cancel()
+            switchingItem = false
+            immediateTransitionInFlight = false
+            immediateAttempted = false
+            suppressAutomaticChrome = false
+        }
+    }
+
+    private func advanceImmediately() {
+        guard !immediateTransitionInFlight, !switchingItem, !ended,
+              player.pendingSeekTarget == nil,
+              !WatchTogetherClient.shared.blocksLocalAdvance(self) else { return }
+        guard !immediateAttempted else {
+            if player.state == .ended { onFinished?() }
+            return
+        }
+        guard AutoplayLimit.current.allowsAutoplay(afterEpisodesInARow: episodesInARow) else {
+            if player.state == .ended { onFinished?() }
+            return
+        }
+        immediateAttempted = true
+        immediateTransitionInFlight = true
+        suppressAutomaticChrome = true
+        let generation = immediateGeneration
+        Task { [weak self] in
+            guard let self else { return }
+            await self.nextLookupTask?.value
+            guard generation == self.immediateGeneration else { return }
+            guard !self.ended, !self.switchingItem, self.immediateBoundaryReached,
+                  !WatchTogetherClient.shared.blocksLocalAdvance(self),
+                  AutoplayLimit.current.allowsAutoplay(afterEpisodesInARow: self.episodesInARow) else {
+                self.immediateTransitionInFlight = false
+                self.immediateAttempted = false
+                self.suppressAutomaticChrome = false
+                if !self.ended, self.player.state == .ended { self.onFinished?() }
+                return
+            }
+            guard let next = self.nextEpisode else {
+                self.immediateTransitionInFlight = false
+                self.suppressAutomaticChrome = false
+                if self.player.state == .ended { self.onFinished?() }
+                return
+            }
+            self.switchItem(to: next, queueIndex: self.queue.map { $0.index + 1 }, autoplayed: true,
+                            immediateGeneration: generation)
         }
     }
 
@@ -940,12 +1050,14 @@ final class MacPlexPlayback: ObservableObject {
 
     /// `featureVersion` marks the movie's turn after its trailers: from the start, on that version.
     private func switchItem(to next: PlexMetadata, queueIndex: Int?, autoplayed: Bool = false,
-                            featureVersion: VersionChoice? = nil) {
-        episodesInARow = autoplayed ? episodesInARow + 1 : 1
+                            featureVersion: VersionChoice? = nil, immediateGeneration: Int? = nil) {
+        if immediateGeneration == nil { cancelImmediateTransition() }
         countdownTask?.cancel()
         upNextCountdown = nil
-        timeline.transportChanged(.other)
-        finishItem(at: player.currentTime)
+        if immediateGeneration == nil {
+            timeline.transportChanged(.other)
+            finishItem(at: player.currentTime)
+        }
         nextTask?.cancel()
         reloadTask?.cancel()
         longStallTask?.cancel()
@@ -955,10 +1067,25 @@ final class MacPlexPlayback: ObservableObject {
             // Up Next keeps the player-menu pick, else decides Home or Away again; a fresh reading is reused.
             guard let self else { return }
             // A cancelled switch leaves the flag to whatever replaced it.
-            defer { if !Task.isCancelled { self.switchingItem = false } }
+            defer {
+                if !Task.isCancelled {
+                    self.switchingItem = false
+                    if immediateGeneration != nil && self.immediateTransitionInFlight && !self.immediateTransitionCommitted {
+                        self.immediateTransitionInFlight = false
+                        self.immediateAttempted = false
+                        self.suppressAutomaticChrome = false
+                        if self.player.state == .ended { self.onFinished?() }
+                    }
+                }
+            }
             let nextRequest: PlexPlaybackRequest
             do {
-                guard let prepared = try await self.plex.preparePlayback(replacing: previous, while: { self.canLoad }, operation: {
+                guard let prepared = try await self.plex.preparePlayback(replacing: previous, while: {
+                    self.canLoad && (immediateGeneration == nil ||
+                        (immediateGeneration == self.immediateGeneration && self.immediateBoundaryReached &&
+                         !WatchTogetherClient.shared.blocksLocalAdvance(self) &&
+                         AutoplayLimit.current.allowsAutoplay(afterEpisodesInARow: self.episodesInARow)))
+                }, operation: {
                     if let featureVersion {
                         return try await self.plex.featurePlayback(for: next, version: featureVersion, previous: previous)
                     }
@@ -966,12 +1093,40 @@ final class MacPlexPlayback: ObservableObject {
                 }) else { return }
                 nextRequest = prepared
             } catch {
-                guard featureVersion != nil, !Task.isCancelled, !ended else { return }
-                cinemaFeature = nil
-                onFailure?(PlaybackFailure.message(for: error))
+                guard !Task.isCancelled, !ended else { return }
+                if featureVersion != nil {
+                    cinemaFeature = nil
+                    onFailure?(PlaybackFailure.message(for: error))
+                } else if let generation = immediateGeneration {
+                    // A late error from an invalidated attempt is not a playback failure.
+                    guard generation == self.immediateGeneration, self.immediateBoundaryReached,
+                          !WatchTogetherClient.shared.blocksLocalAdvance(self),
+                          AutoplayLimit.current.allowsAutoplay(afterEpisodesInARow: self.episodesInARow) else { return }
+                    // Do not retry a failed preparation on every credits tick.
+                    self.immediateAttempted = true
+                    self.immediateTransitionInFlight = false
+                    self.suppressAutomaticChrome = false
+                    // Keep playing credits on a failed early preparation. At EOF, retain the
+                    // existing failure behavior; the controller may then close the player.
+                    if self.player.state == .ended {
+                        if self.request.item.type == "episode" {
+                            onFailure?(String(localized: "Couldn't start the next episode."))
+                        } else {
+                            self.onFinished?()
+                        }
+                    }
+                }
                 return
             }
             guard !Task.isCancelled else { return }
+            if immediateGeneration != nil {
+                self.timeline.transportChanged(.other)
+                self.finishItem(at: self.player.currentTime, forceWatched: true)
+                self.immediateTransitionInFlight = false
+                self.immediateTransitionCommitted = true
+            }
+            self.episodesInARow = autoplayed ? self.episodesInARow + 1 : 1
+            self.immediateAttempted = false
             if featureVersion != nil { cinemaFeature = nil }
             let plex = plex
             let pendingReports = playbackReports.tail

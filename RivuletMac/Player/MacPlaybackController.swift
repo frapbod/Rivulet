@@ -182,12 +182,14 @@ final class MacPlaybackController: NSObject, ObservableObject {
     /// A Watch Together room takes the press first; the player acts when the relay answers.
     func play() {
         guard let session else { return }
+        (session as? MacPlexPlayback)?.releaseAutomaticChrome()
         if let room = session as? MacPlexPlayback, WatchTogetherClient.shared.requestPlay(from: room) { return }
         session.player.play()
     }
 
     func pause() {
         guard let session else { return }
+        (session as? MacPlexPlayback)?.releaseAutomaticChrome()
         if let room = session as? MacPlexPlayback, WatchTogetherClient.shared.requestPause(from: room) { return }
         session.player.pause()
     }

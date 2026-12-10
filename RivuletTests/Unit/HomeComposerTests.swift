@@ -144,8 +144,10 @@ final class StubMediaProvider: MediaProvider, @unchecked Sendable {
     private func recordCall(_ call: String) { callLock.withLock { recordedCalls.append(call) } }
     /// Answers `fullDetail` per item when set.
     var detailResultFor: (@Sendable (MediaItemRef) throws -> MediaItemDetail)?
+    var detailGate: (@Sendable () async -> Void)?
     func fullDetail(for itemRef: MediaItemRef) async throws -> MediaItemDetail {
         recordCall("detail(\(itemRef.itemID))")
+        await detailGate?()
         if let detailResultFor { return try detailResultFor(itemRef) }
         guard let detailResult else { throw MediaProviderError.notFound }
         return detailResult
