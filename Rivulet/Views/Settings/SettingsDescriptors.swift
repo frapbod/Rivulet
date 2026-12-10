@@ -286,7 +286,7 @@ enum SettingsDescriptorStore {
         ),
         "autoplayCountdown": SettingDescriptor(
             icon: "forward.end.alt",
-            description: "How long to wait before automatically playing the next episode. Set to Off to disable autoplay."
+            description: "How long to wait before automatically playing the next episode. Immediately plays it with no Up Next card. Set to Off to disable autoplay."
         ),
         "autoplayLimit": SettingDescriptor(
             icon: "moon.zzz",

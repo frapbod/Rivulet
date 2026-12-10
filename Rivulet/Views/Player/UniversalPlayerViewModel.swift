@@ -758,6 +758,8 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     private var plexStopDelivery: PlexStopDelivery?
     private var plexTimelineStopped: Bool { plexStopDelivery != nil }
     private var watchedItemGeneration: Int?
+    private var providerWatchedItemGeneration: Int?
+    private var providerWatchedReport: Task<Void, Never>?
     private var plexTimelineGeneration = 0
     var heartbeatInterval: Duration {
         get { timeline.heartbeatInterval }
@@ -2041,6 +2043,7 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         #if DEBUG
         if state == .playing { WatchTogetherCoordinator.shared.debugHostIfAsked(self) }
         #endif
+        if state == .playing, playbackState == .paused { immediateCreditsPauseRequested = false }
         recordStallTransition(from: playbackState, to: state)
         trackQualityStall(from: playbackState, to: state)
         playbackState = state
@@ -4597,6 +4600,7 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     // MARK: - Active Player Helpers
 
     private func activePlayer_play() {
+        immediateCreditsPauseRequested = false
         if let ap = aetherPlayer {
             ap.play()
             return
@@ -4605,6 +4609,8 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     }
 
     private func activePlayer_pause() {
+        // The engine's paused state can arrive after an asynchronous lookup returns.
+        immediateCreditsPauseRequested = true
         if let ap = aetherPlayer {
             ap.pause()
             return
@@ -4692,6 +4698,7 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     func seek(to time: TimeInterval, revealsControls: Bool = true, exact: Bool = false) async {
         invalidatePlexCompletion(at: time)
         reopenPlexTimeline(at: time)
+        rearmImmediateCreditsTransition(afterSeekTo: time)
         // An absolute seek (scrub commit, marker skip) supersedes any relative
         // one still in flight; the next skip starts from where this lands.
         seekGeneration += 1
@@ -4723,6 +4730,7 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         let targetTime = max(0, min(base + seconds, duration))
         invalidatePlexCompletion(at: targetTime)
         reopenPlexTimeline(at: targetTime)
+        rearmImmediateCreditsTransition(afterSeekTo: targetTime)
         // Show on Skip Back covers skips back of up to `skipBackSubtitleLimit` in total; going past it ends the window.
         // A skip back at 0 moves nowhere: no tick could arm the window, so it would never close.
         if seconds < 0 { replayWindowOpened?.skips += 1 }
@@ -5674,7 +5682,9 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
                 // Trigger post-video summary when FIRST credits marker actually starts
                 // (skip button will be hidden by UI when postVideoState != .hidden)
                 if credits.id == upNextCredits?.id, opensUpNextAtCredits,
-                   time >= credits.startTimeSeconds && !hasTriggeredPostVideo {
+                   time >= credits.startTimeSeconds && !hasTriggeredPostVideo,
+                   !immediateTransitionInFlight,
+                   !(metadata.type == "episode" && AutoplayCountdown.current == .immediate && immediateCreditsPaused) {
                     hasTriggeredPostVideo = true
                     triggerPostVideoTransition()
                 }
@@ -6101,6 +6111,8 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     /// Opens Up Next one countdown before the end once 85% is watched; a rewind well before re-arms it.
     @discardableResult
     private func triggerUpNextBeforeEndIfDue(at time: TimeInterval) -> Bool {
+        // Immediate advances at EOF, not one synthetic countdown before it.
+        guard metadata.type != "episode" || AutoplayCountdown.current != .immediate else { return false }
         guard duration > 60 else { return false }
         let triggerTime = duration - TimeInterval(autoplayCountdownSetting)
         if time < triggerTime - 10 && hasTriggeredPostVideo {
@@ -6113,9 +6125,12 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         return true
     }
 
-    /// Up Next opens at the credits only for the "Up Next" choice; movies and playlists keep their own path.
+    /// Immediate episodes honor the credits setting even in playlists; other modes keep their path.
     private var opensUpNextAtCredits: Bool {
-        playQueue != nil || metadata.type != "episode" || CreditsBehavior.current().showsUpNextAtCredits
+        if metadata.type == "episode", AutoplayCountdown.current == .immediate {
+            return CreditsBehavior.current().showsUpNextAtCredits
+        }
+        return playQueue != nil || metadata.type != "episode" || CreditsBehavior.current().showsUpNextAtCredits
     }
 
     /// Resolve the next episode EARLY (as soon as Aether's AVPlayer is
@@ -6131,9 +6146,11 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         if metadata.parentRatingKey == nil || metadata.index == nil {
             await fetchFullMetadataIfNeeded()
         }
+        guard generation == itemGeneration else { return }
         let next = await fetchNextEpisode()
+        guard generation == itemGeneration else { return }
         guard let next else {
-            if generation == itemGeneration { nextEpisodeMissing = true }
+            nextEpisodeMissing = true
             return
         }
         nextEpisode = next
@@ -6147,9 +6164,9 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
             Task { await markCurrentAsWatched() }
             return
         }
-        let generation = itemGeneration, stops = stopCount, timeline = plexTimelineGeneration
+        let generation = itemGeneration, stops = stopCount, timeline = plexTimelineGeneration, seek = seekGeneration
         Task {
-            guard generation == itemGeneration, stops == stopCount, timeline == plexTimelineGeneration else { return }
+            guard generation == itemGeneration, stops == stopCount, timeline == plexTimelineGeneration, seek == seekGeneration else { return }
             await handlePlaybackEnded()
         }
     }
@@ -6159,6 +6176,10 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     /// Do not fold this into
     /// `handlePlaybackEnded()`: its other caller runs mid-credits and must not exit.
     func finishPlayback() async {
+        if immediateTransitionInFlight {
+            immediateFinishRequested = true
+            return
+        }
         guard !isSwappingItem else { return }
         if isPlayingCinemaExtra {
             await advanceCinemaExtras()
@@ -6170,36 +6191,93 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
             await markCurrentAsWatched()
             return
         }
-        let generation = itemGeneration, stops = stopCount, timeline = plexTimelineGeneration
+        let generation = itemGeneration, stops = stopCount, timeline = plexTimelineGeneration, seek = seekGeneration
         if case .plex = source {
             let firstFinish = plexStopDelivery?.allowsReplay != true
             sendTimeline(time: currentTime, state: "stopped", force: true)
             plexStopDelivery?.allowsReplay = true
             if firstFinish { enqueuePlexWatchedReport(force: true) }
-            await handlePlaybackEnded(reportsWatched: false)
+            await handlePlaybackEnded(reportsWatched: false, isFinal: true)
         } else {
-            await handlePlaybackEnded()
+            await handlePlaybackEnded(isFinal: true)
         }
-        guard generation == itemGeneration, stops == stopCount, timeline == plexTimelineGeneration else { return }
+        guard generation == itemGeneration, stops == stopCount, timeline == plexTimelineGeneration, seek == seekGeneration else { return }
         if postVideoState == .hidden {
             shouldDismiss = true
         }
     }
 
-    func handlePlaybackEnded(reportsWatched: Bool = true) async {
+    private var immediateTransitionInFlight = false
+    private var immediateFinishRequested = false
+    private var immediateCreditsPauseRequested = false
+    private var immediateCreditsPaused: Bool { immediateCreditsPauseRequested || playbackState == .paused }
+
+    private func rearmImmediateCreditsTransition(afterSeekTo time: TimeInterval) {
+        guard hasTriggeredPostVideo, metadata.type == "episode",
+              AutoplayCountdown.current == .immediate,
+              let credits = PlexPlaybackMarkers.upNextCredits(metadata.creditsMarkers, duration: duration),
+              time < credits.startTimeSeconds else { return }
+        hasTriggeredPostVideo = false
+    }
+
+    func handlePlaybackEnded(reportsWatched: Bool = true, isFinal: Bool = false) async {
         let isEpisode = metadata.type == "episode"
         // This funnel ends ONE item, and it awaits twice before it commits any
         // state. A swap landing in either gap would otherwise write the
         // outgoing episode's ending onto the incoming one — mark it watched at
         // ~0s and open Up Next for the episode after it.
-        let generation = itemGeneration, stops = stopCount, timeline = plexTimelineGeneration
+        let generation = itemGeneration, stops = stopCount, timeline = plexTimelineGeneration, seek = seekGeneration
 
         // Don't re-enter if already showing post-video
-        guard postVideoState == .hidden else { return }
+        guard postVideoState == .hidden, !immediateTransitionInFlight else { return }
+
+        if isEpisode, AutoplayCountdown.current == .immediate {
+            // Never publish a loading or summary card; hidden is not a re-entry guard.
+            immediateTransitionInFlight = true
+            defer {
+                immediateTransitionInFlight = false
+                // Retry at the credits boundary after playback resumes, including
+                // when a pause arrived during lookup or provider preparation.
+                if !isFinal, generation == itemGeneration, stops == stopCount,
+                   timeline == plexTimelineGeneration, seek == seekGeneration, immediateCreditsPaused {
+                    hasTriggeredPostVideo = false
+                }
+                if immediateFinishRequested {
+                    immediateFinishRequested = false
+                    if !isFinal, generation == itemGeneration, stops == stopCount, timeline == plexTimelineGeneration, seek == seekGeneration {
+                        Task { await self.finishPlayback() }
+                    }
+                }
+            }
+            // No next episode follows: end like a movie, marked at the boundary (credits or EOF).
+            guard AutoplayLimit.current.allowsAutoplay(afterEpisodesInARow: episodesInARow) else {
+                if reportsWatched { await markCurrentAsWatched() }
+                return
+            }
+            guard isFinal || !immediateCreditsPaused else { return }
+            if playQueue == nil, metadata.parentRatingKey == nil || metadata.index == nil {
+                await fetchFullMetadataIfNeeded()
+            }
+            guard generation == itemGeneration, stops == stopCount, timeline == plexTimelineGeneration, seek == seekGeneration,
+                  isFinal || !immediateCreditsPaused else { return }
+            let resolved: PlexMetadata?
+            if playQueue == nil, let known = nextEpisode { resolved = known }
+            else { resolved = await fetchNextEpisode() }
+            guard generation == itemGeneration, stops == stopCount, timeline == plexTimelineGeneration, seek == seekGeneration,
+                  isFinal || !immediateCreditsPaused else { return }
+            guard let resolved else {
+                nextEpisodeMissing = true
+                if reportsWatched { await markCurrentAsWatched() }
+                return
+            }
+            nextEpisode = resolved
+            await playNextEpisode(autoplayed: true, requiresUnpausedPlayback: !isFinal)
+            return
+        }
 
         // Movies: no Up Next, just mark watched. A playlist's next entry follows any type.
         // Countdown Off with Credits not Up Next: the episode ends like a movie (#653).
-        let endsWithoutUpNext = autoplayCountdownSetting == 0 && !CreditsBehavior.current().showsUpNextAtCredits
+        let endsWithoutUpNext = AutoplayCountdown.current == .off && !CreditsBehavior.current().showsUpNextAtCredits
         guard playQueue != nil || (isEpisode && !endsWithoutUpNext) else {
             if reportsWatched { await markCurrentAsWatched() }
             return
@@ -6271,8 +6349,10 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
             return
         }
 
+        let generation = itemGeneration
         do {
             let fullMetadata = try await plexMetadataLookup(serverURL, authToken, ratingKey)
+            guard generation == itemGeneration else { return }
 
             // Update our metadata with the parent keys
             if metadata.parentRatingKey == nil {
@@ -6776,11 +6856,11 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     }
 
     /// Start autoplay countdown timer
-    /// The Countdown setting in seconds: 5 when unset, 0 when off.
+    /// Movies retain the normal five-second playlist countdown in immediate episode mode.
     private var autoplayCountdownSetting: Int {
-        UserDefaults.standard.object(forKey: "autoplayCountdown") == nil
-            ? AutoplayCountdown.fiveSeconds.rawValue
-            : UserDefaults.standard.integer(forKey: "autoplayCountdown")
+        let choice = AutoplayCountdown.current
+        if choice == .immediate, metadata.type != "episode" { return AutoplayCountdown.fiveSeconds.rawValue }
+        return choice.seconds ?? 0
     }
 
     func startAutoplayCountdown() {
@@ -6826,14 +6906,17 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         // (`preparedNextProviderPlayback`) and warmed by `prewarmProviderStream`.
         guard case .plex = source else { return }
         guard let next = nextEpisode, let ratingKey = next.ratingKey else { return }
+        let generation = itemGeneration
 
         let networkManager = PlexNetworkManager.shared
 
         // Fetch full metadata with markers
         do {
             let fullMetadata = try await plexMetadataFetch(serverURL, authToken, ratingKey)
+            guard generation == itemGeneration, nextEpisode?.ratingKey == ratingKey else { return }
             preloadedNextMetadata = fullMetadata
         } catch {
+            guard generation == itemGeneration, nextEpisode?.ratingKey == ratingKey else { return }
             print("🎬 [Preload] Failed to fetch metadata: \(error)")
             preloadedNextMetadata = next
         }
@@ -7010,7 +7093,8 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     /// other start comes from the remote and begins a new run.
     /// `queueIndex` is a playlist jump; nil moves a playlist on by one. `skipped` is Siri's
     /// "next episode": like a jump, it leaves an item it didn't reach the end of resumable.
-    func playNextEpisode(autoplayed: Bool = false, queueIndex: Int? = nil, skipped: Bool = false) async {
+    func playNextEpisode(autoplayed: Bool = false, queueIndex: Int? = nil, skipped: Bool = false,
+                         requiresUnpausedPlayback: Bool = false) async {
         guard let next = nextEpisode else { return }
         if WatchTogetherCoordinator.shared.blocksLocalAdvance(self) {
             showCompatibilityNotice(PlaybackNotice(title: String(localized: "Only the host can change what's playing."), symbol: "person.2.fill"))
@@ -7019,7 +7103,8 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         // A provider swap awaits its provider first, so a second call (the
         // countdown and a Play Now press) must not start another one.
         guard !isSwappingItem else { return }
-        let stops = stopCount
+        let stops = stopCount, seek = seekGeneration
+        let cancelOnSeek = autoplayed && AutoplayCountdown.current == .immediate && metadata.type == "episode"
 
         // Everything below runs while the OUTGOING episode is still playing.
         // See `isSwappingItem`.
@@ -7035,8 +7120,8 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
             nextEpisodeError = nil
             let stops = stopCount
             guard let prepared = await preparedNextProviderPlayback(for: next) else { return }
-            // The player was closed while the provider answered.
-            guard stops == stopCount else { return }
+            // A seek or close supersedes an automatic transition.
+            guard stops == stopCount, !cancelOnSeek || seek == seekGeneration else { return }
             nextProviderPlayback = prepared
         } else if playQueue != nil, let key = next.ratingKey {
             if let preloaded = preloadedNextMetadata, preloaded.ratingKey == key, preloaded.Media?.isEmpty == false {
@@ -7044,11 +7129,15 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
             } else {
                 let stops = stopCount
                 let fetched = try? await plexMetadataFetch(serverURL, authToken, key)
-                guard stops == stopCount else { return }
+                guard stops == stopCount, !cancelOnSeek || seek == seekGeneration else { return }
                 guard let fetched, fetched.Media?.isEmpty == false else { return showNextEpisodeError() }
                 queuePlexMetadata = fetched
             }
         }
+
+        // No suspension follows before the swap commits. EOF and explicit picks
+        // keep their normal behavior even if the player is paused or ended.
+        guard !requiresUnpausedPlayback || !immediateCreditsPaused else { return }
 
         // A step-down or track reload for the outgoing episode must not land on the next one.
         streamWorkTask?.cancel()
@@ -7058,10 +7147,11 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         // A playlist pick or a skip before the credits leaves the item resumable: stopped at the playhead, not watched.
         let reachedEnd = (queueIndex == nil && !skipped) || hasTriggeredPostVideo || postVideoState != .hidden
         if case .provider = source {
-            await stopProviderReporter(at: currentTime)
-            guard stops == stopCount else { return }
-            if reachedEnd { await markCurrentAsWatched() }
-            guard stops == stopCount else { return }
+            // Commit the swap without suspending after stopping the old session.
+            // A seek can cancel during preparation, but not strand a stopped reporter
+            // on an outgoing item that continues playing.
+            enqueueProviderStop(at: currentTime)
+            if reachedEnd { enqueueProviderWatchedReport() }
         } else if !isPlayingCinemaExtra {
             sendTimeline(time: currentTime, state: "stopped", force: true)
             let delivery = plexStopDelivery, wasWatched = watchedItemGeneration == itemGeneration
@@ -7083,6 +7173,9 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         let outgoingReports = playbackReports.tail
 
         // Stop countdown and reset all countdown state
+        if cancelOnSeek && !controlsFocusActive && !isRailPanelOpen {
+            showControls = false
+        }
         countdownTimer?.invalidate()
         countdownTimer = nil
         countdownSeconds = 0
@@ -7116,6 +7209,7 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
             applyVersion(version, to: metadata.Media)
         }
         duration = Self.metadataDuration(metadata)
+        immediateCreditsPauseRequested = false
         plexPlaybackSessionIdentifier = UUID().uuidString
         plexStopDelivery = nil
         // metadata isn't @Published (its ratingKey is the only identity
@@ -7245,6 +7339,7 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
             pendingCinemaAdvanceGeneration = nil
             await advanceCinemaExtras()
         }
+        await outgoingReports?.value
     }
 
     /// Dismiss post-video overlay and return to fullscreen video
@@ -7508,13 +7603,14 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
             NotificationCenter.default.post(name: .plexDataNeedsRefresh, object: nil)
             return
         }
-        if case .provider(let playback) = source {
-            await stopProviderReporter(at: time)
+        if case .provider = source {
+            let stopped = enqueueProviderStop(at: time)
+            let watched: Task<Void, Never>?
             if duration > 0 && time / duration > 0.9 {
-                try? await PlaybackReportTimeout.run(for: providerReportTimeout) {
-                    try await playback.provider.markPlayed(playback.item.ref)
-                }
-            }
+                watched = enqueueProviderWatchedReport()
+            } else { watched = nil }
+            await stopped?.value
+            await watched?.value
             NotificationCenter.default.post(name: .plexDataNeedsRefresh, object: nil)
             return
         }
@@ -7573,14 +7669,35 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         // A provider session stays open: this runs at the credits while the
         // video keeps playing, and `stopped` would end the server session
         // (and a transcode) under it. `.ended`, exit and the swap stop it.
-        if case .provider(let playback) = source {
-            try? await PlaybackReportTimeout.run(for: providerReportTimeout) {
-                try await playback.provider.markPlayed(playback.item.ref)
-            }
+        if case .provider = source {
+            await enqueueProviderWatchedReport()?.value
             NotificationCenter.default.post(name: .plexDataNeedsRefresh, object: nil)
             return
         }
         await enqueuePlexWatchedReport()?.value
+    }
+
+    @discardableResult
+    private func enqueueProviderWatchedReport() -> Task<Void, Never>? {
+        guard case .provider(let playback) = source else { return nil }
+        let generation = itemGeneration
+        if providerWatchedItemGeneration == generation { return providerWatchedReport }
+        providerWatchedItemGeneration = generation
+        let timeout = providerReportTimeout
+        let task = playbackReports.enqueue { [weak self] in
+            do {
+                try await PlaybackReportTimeout.run(for: timeout) {
+                    try await playback.provider.markPlayed(playback.item.ref)
+                }
+            } catch {
+                if self?.providerWatchedItemGeneration == generation {
+                    self?.providerWatchedItemGeneration = nil
+                    self?.providerWatchedReport = nil
+                }
+            }
+        }
+        providerWatchedReport = task
+        return task
     }
 
     @discardableResult

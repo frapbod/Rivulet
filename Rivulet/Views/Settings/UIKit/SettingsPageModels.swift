@@ -331,8 +331,8 @@ enum SettingsContent {
     private static var autoplayCountdownPicker: [SettingsRowItem] {
         AutoplayCountdown.allCases.map { opt in
             SettingsRowItem(id: "ac_\(opt.rawValue)", verbatim: opt.description, kind: .option(
-                isSelected: { SettingsStore.int("autoplayCountdown", default: AutoplayCountdown.fiveSeconds.rawValue) == opt.rawValue },
-                select: { SettingsStore.setInt("autoplayCountdown", opt.rawValue) }))
+                isSelected: { AutoplayCountdown.current == opt },
+                select: { AutoplayCountdown.set(opt) }))
         }
     }
 
@@ -613,7 +613,7 @@ enum SettingsContent {
             .header("Autoplay"),
             SettingsRowItem(id: "autoplayCountdown", title: "Countdown",
                             kind: .navigationValue(.autoplayCountdownPicker, value: {
-                                AutoplayCountdown(rawValue: SettingsStore.int("autoplayCountdown", default: AutoplayCountdown.fiveSeconds.rawValue))?.description ?? ""
+                                AutoplayCountdown.current.description
                             })),
             SettingsRowItem(id: "autoplayLimit", title: "Limit",
                             kind: .navigationValue(.autoplayLimitPicker, value: { AutoplayLimit.current.description })),
