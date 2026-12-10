@@ -31,6 +31,7 @@ struct RivuletMacApp: App {
         PlexAuthManager.prefersSecureLocalConnections = true
         SkipLengthKeys.migrateLegacyKeys()
         CinemaExtras.migratePreRollPreference()
+        AutoplayCountdown.migrateImmediate()
         // "Mac", not the computer's name: the same entry the iOS app on a Mac shows on plex.tv,
         // and a name like "Bain’s MacBook Pro" puts a non-ASCII quote in a request header.
         PlexAPI.platform = "macOS"
