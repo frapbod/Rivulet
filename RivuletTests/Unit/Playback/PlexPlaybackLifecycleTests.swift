@@ -389,10 +389,12 @@ final class PlexPlaybackLifecycleTests: XCTestCase {
         let defaults = UserDefaults.standard
         let previous = defaults.object(forKey: CreditsBehavior.storageKey)
         let countdown = defaults.object(forKey: AutoplayCountdown.storageKey)
-        defaults.set(5, forKey: AutoplayCountdown.storageKey)
+        let countdownMode = defaults.object(forKey: AutoplayCountdown.modeKey)
+        AutoplayCountdown.set(.fiveSeconds)
         defer {
             defaults.set(previous, forKey: CreditsBehavior.storageKey)
             defaults.set(countdown, forKey: AutoplayCountdown.storageKey)
+            defaults.set(countdownMode, forKey: AutoplayCountdown.modeKey)
         }
         let credits = PlexMarker(id: 1, type: "credits", startTimeOffset: 90000, endTimeOffset: 100000)
 
@@ -422,6 +424,74 @@ final class PlexPlaybackLifecycleTests: XCTestCase {
             XCTAssertTrue(vm.shouldDismiss)
             vm.stopPlayback()
         }
+    }
+
+    func testImmediateLookupDoesNotAdvanceOrDismissAfterRewind() async throws {
+        let defaults = UserDefaults.standard
+        let seconds = defaults.object(forKey: AutoplayCountdown.storageKey)
+        let mode = defaults.object(forKey: AutoplayCountdown.modeKey)
+        let limit = defaults.object(forKey: AutoplayLimit.storageKey)
+        defer {
+            defaults.set(seconds, forKey: AutoplayCountdown.storageKey)
+            defaults.set(mode, forKey: AutoplayCountdown.modeKey)
+            defaults.set(limit, forKey: AutoplayLimit.storageKey)
+        }
+        AutoplayCountdown.set(.immediate)
+        defaults.set(AutoplayLimit.off.rawValue, forKey: AutoplayLimit.storageKey)
+        let requests = Requests()
+        let vm = try await player(requests, type: "episode")
+        let arrived = expectation(description: "episode lookup started")
+        var release: CheckedContinuation<Void, Never>?
+        vm.plexMetadataLookup = { _, _, _ in
+            await withCheckedContinuation { continuation in
+                release = continuation
+                arrived.fulfill()
+            }
+            throw URLError(.resourceUnavailable)
+        }
+        let ending = Task { await vm.finishPlayback() }
+        await fulfillment(of: [arrived], timeout: 2)
+        await vm.seek(to: 20, revealsControls: false)
+        release?.resume()
+        await ending.value
+        XCTAssertEqual(vm.metadata.ratingKey, "100")
+        XCTAssertEqual(vm.postVideoState, .hidden)
+        XCTAssertFalse(vm.shouldDismiss)
+    }
+
+    func testImmediateFinalLookupRacingEOFReportsWatchedOnce() async throws {
+        let defaults = UserDefaults.standard
+        let seconds = defaults.object(forKey: AutoplayCountdown.storageKey)
+        let mode = defaults.object(forKey: AutoplayCountdown.modeKey)
+        let limit = defaults.object(forKey: AutoplayLimit.storageKey)
+        defer {
+            defaults.set(seconds, forKey: AutoplayCountdown.storageKey)
+            defaults.set(mode, forKey: AutoplayCountdown.modeKey)
+            defaults.set(limit, forKey: AutoplayLimit.storageKey)
+        }
+        AutoplayCountdown.set(.immediate)
+        defaults.set(AutoplayLimit.off.rawValue, forKey: AutoplayLimit.storageKey)
+        let requests = Requests()
+        let vm = try await player(requests, type: "episode")
+        let arrived = expectation(description: "episode lookup started")
+        let watched = expectation(description: "watched reported")
+        requests.onEvent = { if $0 == "watched:100" { watched.fulfill() } }
+        var release: CheckedContinuation<Void, Never>?
+        vm.plexMetadataLookup = { _, _, _ in
+            await withCheckedContinuation { continuation in
+                release = continuation
+                arrived.fulfill()
+            }
+            throw URLError(.resourceUnavailable)
+        }
+        let ending = Task { await vm.finishPlayback() }
+        await fulfillment(of: [arrived], timeout: 2)
+        await vm.finishPlayback()
+        release?.resume()
+        await ending.value
+        await fulfillment(of: [watched], timeout: 2)
+        XCTAssertEqual(requests.events.filter { $0 == "watched:100" }.count, 1)
+        XCTAssertTrue(vm.shouldDismiss)
     }
 
     func testMultipleCreditsSkipsKeepPostCreditsSceneOpenAndStopOnlyAtFinalCredits() async throws {
@@ -584,8 +654,12 @@ final class PlexPlaybackLifecycleTests: XCTestCase {
 
     func testExitCancelsPendingAutoplayCountdown() async throws {
         let previous = UserDefaults.standard.object(forKey: AutoplayCountdown.storageKey)
-        defer { UserDefaults.standard.set(previous, forKey: AutoplayCountdown.storageKey) }
-        UserDefaults.standard.set(20, forKey: AutoplayCountdown.storageKey)
+        let previousMode = UserDefaults.standard.object(forKey: AutoplayCountdown.modeKey)
+        defer {
+            UserDefaults.standard.set(previous, forKey: AutoplayCountdown.storageKey)
+            UserDefaults.standard.set(previousMode, forKey: AutoplayCountdown.modeKey)
+        }
+        AutoplayCountdown.set(.twentySeconds)
         let requests = Requests()
         let vm = try await player(requests)
         vm.startAutoplayCountdown()
@@ -598,8 +672,12 @@ final class PlexPlaybackLifecycleTests: XCTestCase {
 
     func testNaturalEndDuringCountdownStopsWithoutRestartingCountdown() async throws {
         let previous = UserDefaults.standard.object(forKey: AutoplayCountdown.storageKey)
-        defer { UserDefaults.standard.set(previous, forKey: AutoplayCountdown.storageKey) }
-        UserDefaults.standard.set(20, forKey: AutoplayCountdown.storageKey)
+        let previousMode = UserDefaults.standard.object(forKey: AutoplayCountdown.modeKey)
+        defer {
+            UserDefaults.standard.set(previous, forKey: AutoplayCountdown.storageKey)
+            UserDefaults.standard.set(previousMode, forKey: AutoplayCountdown.modeKey)
+        }
+        AutoplayCountdown.set(.twentySeconds)
         let requests = Requests()
         let vm = try await player(requests)
         vm.reportPlaybackState(.playing)
@@ -1216,8 +1294,12 @@ final class PlexPlaybackLifecycleTests: XCTestCase {
 
     func testShortRewindRearmsCompletionWhenCrossingTheBoundaryAgain() async throws {
         let previous = UserDefaults.standard.object(forKey: AutoplayCountdown.storageKey)
-        defer { UserDefaults.standard.set(previous, forKey: AutoplayCountdown.storageKey) }
-        UserDefaults.standard.set(20, forKey: AutoplayCountdown.storageKey)
+        let previousMode = UserDefaults.standard.object(forKey: AutoplayCountdown.modeKey)
+        defer {
+            UserDefaults.standard.set(previous, forKey: AutoplayCountdown.storageKey)
+            UserDefaults.standard.set(previousMode, forKey: AutoplayCountdown.modeKey)
+        }
+        AutoplayCountdown.set(.twentySeconds)
         let credits = PlexMarker(id: 1, type: "credits", startTimeOffset: 80000, endTimeOffset: 100000)
         let cases: [([PlexMarker], TimeInterval, TimeInterval)] = [([credits], 80, 85), ([], 85, 87)]
         for (markers, boundary, exitTime) in cases {
@@ -1244,8 +1326,12 @@ final class PlexPlaybackLifecycleTests: XCTestCase {
 
     func testFinishedPlaybackShortRewindRearmsCompletion() async throws {
         let previous = UserDefaults.standard.object(forKey: AutoplayCountdown.storageKey)
-        defer { UserDefaults.standard.set(previous, forKey: AutoplayCountdown.storageKey) }
-        UserDefaults.standard.set(20, forKey: AutoplayCountdown.storageKey)
+        let previousMode = UserDefaults.standard.object(forKey: AutoplayCountdown.modeKey)
+        defer {
+            UserDefaults.standard.set(previous, forKey: AutoplayCountdown.storageKey)
+            UserDefaults.standard.set(previousMode, forKey: AutoplayCountdown.modeKey)
+        }
+        AutoplayCountdown.set(.twentySeconds)
         let credits = PlexMarker(id: 1, type: "credits", startTimeOffset: 80000, endTimeOffset: 100000)
         let cases: [([PlexMarker], TimeInterval, TimeInterval)] = [([credits], 80, 85), ([], 85, 87)]
         for (markers, boundary, exitTime) in cases {
@@ -1278,6 +1364,14 @@ final class PlexPlaybackLifecycleTests: XCTestCase {
     }
 
     func testUpNextAppearsWhileFinalStopOrScrobbleIsPending() async throws {
+        let defaults = UserDefaults.standard
+        let seconds = defaults.object(forKey: AutoplayCountdown.storageKey)
+        let mode = defaults.object(forKey: AutoplayCountdown.modeKey)
+        defer {
+            defaults.set(seconds, forKey: AutoplayCountdown.storageKey)
+            defaults.set(mode, forKey: AutoplayCountdown.modeKey)
+        }
+        AutoplayCountdown.set(.fiveSeconds)
         let entries = ["100", "200"].map { key in
             PlaylistEntry(entryID: key, item: MediaItem(
                 ref: MediaItemRef(providerID: "plex:test", itemID: key), kind: .episode, title: key, sortTitle: nil,
