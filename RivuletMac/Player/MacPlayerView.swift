@@ -63,8 +63,8 @@ struct MacPlayerView: View {
                 .gesture(MagnifyGesture().onEnded { player.fillsScreen = $0.magnification > 1 })
 
             controls
-                .opacity(chromeVisible ? 1 : 0)
-                .allowsHitTesting(chromeVisible)
+                .opacity(chromeVisible && !session.suppressAutomaticChrome ? 1 : 0)
+                .allowsHitTesting(chromeVisible && !session.suppressAutomaticChrome)
 
             if isBusy, !chromeVisible, failure == nil {
                 ProgressView().controlSize(.large).colorScheme(.dark)
@@ -87,8 +87,11 @@ struct MacPlayerView: View {
         .onDisappear { hideTask?.cancel() }
         .onChange(of: player.state == .playing) { _, playing in
             // Paused keeps the controls up, like the system player.
-            if !playing { chromeVisible = true }
+            if !playing && !session.suppressAutomaticChrome { chromeVisible = true }
             scheduleHide()
+        }
+        .onChange(of: session.suppressAutomaticChrome) { _, suppress in
+            if suppress { chromeVisible = false }
         }
         .onChange(of: failure) { _, failure in if failure != nil { chromeVisible = true } }
         .onChange(of: contextualAction?.title) { _, title in
@@ -505,6 +508,8 @@ struct MacPlayerView: View {
         defer { pointerLocation = location }
         guard let last = pointerLocation else { return }
         guard abs(location.x - last.x) > 2 || abs(location.y - last.y) > 2 else { return }
+        session.releaseAutomaticChrome()
+        guard !session.suppressAutomaticChrome else { return }
         if !chromeVisible { chromeVisible = true }
         scheduleHide()
     }
