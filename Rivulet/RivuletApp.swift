@@ -45,6 +45,7 @@ struct RivuletApp: App {
         UserDefaults.standard.register(defaults: ["showHomeHero": true])
         SkipLengthKeys.migrateLegacyKeys()
         CinemaExtras.migratePreRollPreference()
+        AutoplayCountdown.migrateImmediate()
         OpenSourceLicenses.linksLibTrueHD = AetherPlayer.buildsHeightAudio
         // Every surface is dark artwork, so menus, popups and alerts stay dark in Light mode
         // too; Settings alone follows the system. On the window: SwiftUI's preferredColorScheme
