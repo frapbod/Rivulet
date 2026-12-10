@@ -26,6 +26,7 @@ struct MacPlaybackSettingsView: View {
     /// Bumped on every track-intent write: `TrackIntentStore` is not observable.
     @State private var trackRevision = 0
     @AppStorage(AutoplayCountdown.storageKey) private var autoplayCountdown = AutoplayCountdown.fiveSeconds.rawValue
+    @AppStorage(AutoplayCountdown.modeKey) private var autoplayCountdownMode = ""
     @AppStorage(AutoplayLimit.storageKey) private var autoplayLimit = AutoplayLimit.off.rawValue
     @AppStorage(CinemaExtras.countKey) private var cinemaTrailers = 0
     @AppStorage(CinemaExtras.preRollsKey) private var playPreRolls = CinemaExtras.defaultPlayPreRolls
@@ -78,7 +79,10 @@ struct MacPlaybackSettingsView: View {
             }
 
             Section {
-                Picker("Countdown", selection: $autoplayCountdown) {
+                Picker("Countdown", selection: Binding(
+                    get: { _ = autoplayCountdown; _ = autoplayCountdownMode; return AutoplayCountdown.current.rawValue },
+                    set: { if let choice = AutoplayCountdown(rawValue: $0) { AutoplayCountdown.set(choice) } }
+                )) {
                     ForEach(AutoplayCountdown.allCases, id: \.rawValue) { Text($0.description).tag($0.rawValue) }
                 }
                 Picker("Limit", selection: $autoplayLimit) {
