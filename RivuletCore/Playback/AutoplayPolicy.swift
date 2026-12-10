@@ -6,21 +6,50 @@ import Foundation
 // MARK: - Autoplay Countdown
 
 enum AutoplayCountdown: Int, CaseIterable, CustomStringConvertible {
+    // An in-memory discriminator only: never write this value to defaults.
+    case immediate = -1
     case off = 0
     case fiveSeconds = 5
     case tenSeconds = 10
     case twentySeconds = 20
 
     static let storageKey = "autoplayCountdown"
+    static let modeKey = "autoplayCountdownMode"
 
-    /// The Countdown setting: 5 seconds when unset.
-    static var current: AutoplayCountdown {
-        guard UserDefaults.standard.object(forKey: storageKey) != nil else { return .fiveSeconds }
-        return AutoplayCountdown(rawValue: UserDefaults.standard.integer(forKey: storageKey)) ?? .fiveSeconds
+    static let migrationKey = "autoplayImmediateMigration1"
+
+    /// Apply once at app launch, preserving any later manual choice.
+    static func migrateImmediate(defaults: UserDefaults = .standard) {
+        guard !defaults.bool(forKey: migrationKey) else { return }
+        set(.immediate, defaults: defaults)
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    /// Keep the legacy seconds key valid for older builds, which read it directly.
+    static func set(_ choice: AutoplayCountdown, defaults: UserDefaults = .standard) {
+        defaults.set(choice == .immediate ? fiveSeconds.rawValue : choice.rawValue, forKey: storageKey)
+        defaults.set(choice == .immediate ? "immediate" : "seconds", forKey: modeKey)
+    }
+
+    static func current(defaults: UserDefaults) -> AutoplayCountdown {
+        if defaults.string(forKey: modeKey) == "immediate" { return .immediate }
+        guard defaults.object(forKey: storageKey) != nil else { return .immediate }
+        let value = AutoplayCountdown(rawValue: defaults.integer(forKey: storageKey))
+        return value == .immediate ? .fiveSeconds : value ?? .fiveSeconds
+    }
+
+    static var current: AutoplayCountdown { current(defaults: .standard) }
+
+    var seconds: Int? {
+        switch self {
+        case .fiveSeconds, .tenSeconds, .twentySeconds: rawValue
+        case .off, .immediate: nil
+        }
     }
 
     var description: String {
         switch self {
+        case .immediate: return String(localized: "Immediately")
         case .off: return String(localized: "Off")
         case .fiveSeconds: return String(localized: "5 seconds")
         case .tenSeconds: return String(localized: "10 seconds")
