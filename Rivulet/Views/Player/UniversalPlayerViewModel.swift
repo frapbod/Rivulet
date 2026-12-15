@@ -5803,9 +5803,9 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
                 releaseActiveMarker(unlessItIs: credits)
                 handleCreditsMarkerActive(credits, currentTime: time)
 
-                // Trigger post-video summary when FIRST credits marker actually starts
+                // PMS can reuse a marker ID. Only trigger at the selected boundary.
                 // (skip button will be hidden by UI when postVideoState != .hidden)
-                if credits.id == upNextCredits?.id, opensUpNextAtCredits,
+                if credits.id == upNextCredits?.id, credits.startTimeOffset == upNextCredits?.startTimeOffset, opensUpNextAtCredits,
                    time >= credits.startTimeSeconds && !hasTriggeredPostVideo {
                     hasTriggeredPostVideo = true
                     triggerPostVideoTransition()
