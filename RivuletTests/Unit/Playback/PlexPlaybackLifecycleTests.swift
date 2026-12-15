@@ -533,6 +533,36 @@ final class PlexPlaybackLifecycleTests: XCTestCase {
         }
     }
 
+    func testFinalCreditsSharingAnIDStillOpenUpNext() async throws {
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: CreditsBehavior.storageKey)
+        let countdown = defaults.object(forKey: AutoplayCountdown.storageKey)
+        defaults.set(5, forKey: AutoplayCountdown.storageKey)
+        defer {
+            defaults.set(previous, forKey: CreditsBehavior.storageKey)
+            defaults.set(countdown, forKey: AutoplayCountdown.storageKey)
+        }
+        CreditsBehavior.set(.upNext)
+        let markers = try JSONDecoder().decode([PlexMarker].self, from: Data(#"""
+        [{"id":19,"type":"credits","startTimeOffset":60000,"endTimeOffset":70000,"Attributes":{"version":4}},
+         {"id":19,"type":"credits","startTimeOffset":90000,"endTimeOffset":100000,"final":true}]
+        """#.utf8))
+        let requests = Requests()
+        let vm = try await player(requests, markers: markers, type: "episode")
+        defer { vm.stopPlayback() }
+        let opened = expectation(description: "Up Next opens at the final credits")
+        var loading = false
+        let subscription = vm.$postVideoState.sink { state in
+            if state == .loading { loading = true }
+            if loading && state == .hidden { opened.fulfill() }
+        }
+        defer { subscription.cancel() }
+        vm.reportPlaybackState(.playing)
+        vm.checkMarkers(at: 90)
+        await fulfillment(of: [opened], timeout: 1)
+        XCTAssertTrue(loading)
+    }
+
     func testMultipleCreditsSkipsKeepPostCreditsSceneOpenAndStopOnlyAtFinalCredits() async throws {
         let defaults = UserDefaults.standard
         let previous = defaults.object(forKey: CreditsBehavior.storageKey)
