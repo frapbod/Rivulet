@@ -17,6 +17,23 @@ final class UpNextCreditsTests: XCTestCase {
         PlexMarker(id: id, type: "credits", startTimeOffset: Int(start * 1000), endTimeOffset: Int(end * 1000))
     }
 
+    func testPlexCreditsBeforePostCreditsSceneDoNotOpenUpNext() throws {
+        // PMS omits final on the non-final versioned credits in S7E8.
+        let marker = try JSONDecoder().decode(PlexMarker.self, from: Data(
+            #"{"id":19,"type":"credits","startTimeOffset":3564112,"endTimeOffset":3594112,"Attributes":{"id":19,"version":4}}"#.utf8))
+        XCTAssertNil(PlexPlaybackMarkers.upNextCredits([marker], duration: 3635.68))
+    }
+
+    func testOnlyExplicitFinalOpensUpNextWhenFlagsArePresent() throws {
+        let markers = try JSONDecoder().decode([PlexMarker].self, from: Data(#"""
+        [{"id":1,"type":"credits","startTimeOffset":2400000,"endTimeOffset":2450000,"final":false},
+         {"id":2,"type":"credits","startTimeOffset":2500000,"endTimeOffset":2600000},
+         {"id":3,"type":"credits","startTimeOffset":2650000,"endTimeOffset":2700000,"final":1}]
+        """#.utf8))
+        XCTAssertNil(PlexPlaybackMarkers.upNextCredits([markers[0]], duration: 2700))
+        XCTAssertEqual(PlexPlaybackMarkers.upNextCredits(markers, duration: 2700)?.id, 3)
+    }
+
     func testEarlyCreditsMarkerDoesNotHoldUpNextShut() {
         let opening = credits(1, 60, 120)
         let ending = credits(2, 2500, 2700)
