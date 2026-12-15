@@ -19,11 +19,18 @@ enum PlexPlaybackMarkers {
         return (plex + extra).sorted { ($0.startTimeOffset ?? 0) < ($1.startTimeOffset ?? 0) }
     }
 
-    /// The credits marker that opens Up Next: the earliest that reads as end credits.
-    /// Not server order: an early "credits" marker would otherwise keep Up Next shut until the file ends.
+    /// PMS can omit `final` instead of sending false. Its versioned credits can
+    /// end before a scene even when there's no second marker. Keep the old
+    /// heuristic for unflagged legacy and provider markers.
     static func upNextCredits(_ markers: [PlexMarker], duration: TimeInterval) -> PlexMarker? {
-        markers
-            .filter { $0.isCredits && $0.endTimeSeconds > $0.startTimeSeconds && readsAsEndCredits($0, duration: duration) }
+        let hasFlags = markers.contains { $0.isCredits && $0.final?.value != nil }
+        return markers
+            .filter { marker in
+                guard marker.isCredits, marker.endTimeSeconds > marker.startTimeSeconds,
+                      readsAsEndCredits(marker, duration: duration) else { return false }
+                if hasFlags { return marker.final?.value == true }
+                return marker.Attributes?.version == nil || marker.endTimeSeconds >= duration
+            }
             .min { $0.startTimeSeconds < $1.startTimeSeconds }
     }
 

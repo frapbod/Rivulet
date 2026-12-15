@@ -504,6 +504,35 @@ final class PlexPlaybackLifecycleTests: XCTestCase {
         XCTAssertTrue(vm.skipPillOwnsFocus)
     }
 
+    func testNonFinalCreditsOfferSkipWithoutStartingUpNext() async throws {
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: CreditsBehavior.storageKey)
+        defer { defaults.set(previous, forKey: CreditsBehavior.storageKey) }
+        CreditsBehavior.set(.upNext)
+        let markers = try JSONDecoder().decode([PlexMarker].self, from: Data(#"""
+        [{"id":19,"type":"credits","startTimeOffset":60000,"endTimeOffset":70000,"Attributes":{"version":4}},
+         {"id":19,"type":"credits","startTimeOffset":90000,"endTimeOffset":100000,"final":true}]
+        """#.utf8))
+        for credits in [[markers[0]], markers] {
+            let requests = Requests()
+            let vm = try await player(requests, markers: credits, type: "episode")
+            defer { vm.stopPlayback() }
+            vm.reportPlaybackState(.playing)
+            vm.checkMarkers(at: 60)
+            XCTAssertTrue(vm.showsSkipPill)
+            XCTAssertEqual(vm.activeMarker?.endTimeSeconds, 70)
+            await vm.skipActiveMarker()
+            vm.checkMarkers(at: 75)
+            XCTAssertNil(vm.activeMarker)
+            XCTAssertEqual(vm.postVideoState, .hidden)
+            XCTAssertFalse(vm.shouldDismiss)
+            XCTAssertFalse(requests.events.contains("stopped:100"))
+            await vm.finishPlayback()
+            await vm.reportFinalProgress(time: 100, duration: 100)
+            XCTAssertEqual(requests.events.filter { $0 == "stopped:100" }.count, 1)
+        }
+    }
+
     func testMultipleCreditsSkipsKeepPostCreditsSceneOpenAndStopOnlyAtFinalCredits() async throws {
         let defaults = UserDefaults.standard
         let previous = defaults.object(forKey: CreditsBehavior.storageKey)
