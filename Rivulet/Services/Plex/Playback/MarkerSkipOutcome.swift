@@ -30,7 +30,7 @@ enum MarkerSkipPolicy {
     /// the skip counts as "finishing" rather than seeking. Generous by
     /// design: Plex credits markers are frequently a beat short of the
     /// container duration, and the difference is never watchable content.
-    static let finishToleranceSeconds: TimeInterval = 1.0
+    static let finishToleranceSeconds = PlexPlaybackMarkers.endOfFileToleranceSeconds
 
     /// Landing distance from `duration` for an ordinary seek, so we never
     /// seek to literal EOF.
