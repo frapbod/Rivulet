@@ -257,6 +257,12 @@ nonisolated struct PlexOnDeck: Codable, Sendable {
 
 /// Plex media marker (intro, credits, commercial)
 nonisolated struct PlexMarker: Codable, Identifiable, Sendable {
+    struct MarkerAttributes: Codable, Sendable {
+        var version: Int?
+    }
+
+    var final: PlexBool?
+    var Attributes: MarkerAttributes?
     var id: Int?
     var type: String?              // "intro", "credits", "commercial"
     var startTimeOffset: Int?      // Start time in milliseconds
