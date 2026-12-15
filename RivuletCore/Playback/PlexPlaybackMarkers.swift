@@ -12,6 +12,10 @@
 import Foundation
 
 enum PlexPlaybackMarkers {
+    /// Credits ending this close to the end run to it. Plex's are often a beat short, and
+    /// the player's duration is its own, not Plex's whole milliseconds.
+    static let endOfFileToleranceSeconds: TimeInterval = 1.0
+
     /// Plex's markers, then the community ones whose kind Plex lacks, by start.
     static func merged(plex: [PlexMarker], community: [PlexMarker]) -> [PlexMarker] {
         let present = Set(plex.compactMap(\.type))
@@ -29,7 +33,7 @@ enum PlexPlaybackMarkers {
                 guard marker.isCredits, marker.endTimeSeconds > marker.startTimeSeconds,
                       readsAsEndCredits(marker, duration: duration) else { return false }
                 if hasFlags { return marker.final?.value == true }
-                return marker.Attributes?.version == nil || marker.endTimeSeconds >= duration
+                return marker.Attributes?.version == nil || marker.endTimeSeconds >= duration - endOfFileToleranceSeconds
             }
             .min { $0.startTimeSeconds < $1.startTimeSeconds }
     }
