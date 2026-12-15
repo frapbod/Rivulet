@@ -24,6 +24,13 @@ final class UpNextCreditsTests: XCTestCase {
         XCTAssertNil(PlexPlaybackMarkers.upNextCredits([marker], duration: 3635.68))
     }
 
+    func testVersionedCreditsWithinOneSecondOfTheEndOpenUpNext() throws {
+        // The player's duration can run past Plex's whole milliseconds.
+        let marker = try JSONDecoder().decode(PlexMarker.self, from: Data(
+            #"{"id":19,"type":"credits","startTimeOffset":1290000,"endTimeOffset":1320000,"Attributes":{"id":19,"version":4}}"#.utf8))
+        XCTAssertEqual(PlexPlaybackMarkers.upNextCredits([marker], duration: 1320.5)?.id, 19)
+    }
+
     func testOnlyExplicitFinalOpensUpNextWhenFlagsArePresent() throws {
         let markers = try JSONDecoder().decode([PlexMarker].self, from: Data(#"""
         [{"id":1,"type":"credits","startTimeOffset":2400000,"endTimeOffset":2450000,"final":false},
