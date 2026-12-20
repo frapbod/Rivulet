@@ -32,7 +32,13 @@ struct MacSearchView: View {
     @EnvironmentObject private var browse: BrowseStore
     @Environment(\.macOpen) private var open
     @AppStorage("macRecentSearches") private var recentsRaw = ""
+    private struct SearchID: Equatable {
+        let query: String
+        let retry: Int
+    }
+
     @State private var query = ""
+    @State private var retryRevision = 0
     @State private var scope = Scope.all
     @State private var results = SearchHits()
     @State private var isSearching = false
@@ -53,7 +59,10 @@ struct MacSearchView: View {
                 ForEach(Scope.allCases) { Text($0.title).tag($0) }
             }
             .onSubmit(of: .search) { remember(trimmedQuery) }
-            .task(id: query) { MacExtrasStage.search(query); await search() }
+            .task(id: SearchID(query: query, retry: retryRevision)) {
+                MacExtrasStage.search(query)
+                await search()
+            }
             .onAppear { fieldFocused = true }
             .onReceive(NotificationCenter.default.publisher(for: .macFocusSearch)) { _ in fieldFocused = true }
             // Opening a result pushes over this view; that is when the query counts as a recent search.
@@ -65,7 +74,7 @@ struct MacSearchView: View {
         if trimmedQuery.isEmpty {
             recentSearches
         } else if let error {
-            MacErrorView(title: "Couldn’t Search", message: error) { await search() }
+            MacErrorView(title: "Couldn’t Search", message: error) { retryRevision += 1 }
         } else if groups.isEmpty {
             if isSearching {
                 ProgressView()
