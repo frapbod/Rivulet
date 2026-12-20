@@ -14,6 +14,57 @@ final class SearchResultsTests: XCTestCase {
         JellyfinFixtures.mediaItem(id, kind: kind, providerID: provider)
     }
 
+    @MainActor
+    func test_newQueryCancelsStalledServerWithoutWaitingForItToPublishFastHits() async throws {
+        let started = expectation(description: "slow request started")
+        let visible = expectation(description: "fast result visible")
+        let cancelled = expectation(description: "old request cancelled")
+        let slow = StubMediaProvider(id: "slow", displayName: "Slow")
+        let late = item("late", .movie, provider: slow.id)
+        slow.onSearch = { _ in
+            started.fulfill()
+            do { try await Task.sleep(for: .seconds(3600)) } catch { cancelled.fulfill() }
+            return [late] // Even a transport ignoring cancellation must not publish.
+        }
+        let fast = StubMediaProvider(id: "fast")
+        fast.searchItems = [item("first", .movie, provider: fast.id)]
+        var shown: [String] = []
+        let old = Task {
+            try await SearchResults.search("old", providers: [slow, fast]) { page in
+                shown = page.hits().titles.map(\.ref.itemID)
+                if shown == ["first"] && page.status.contains("Slow") { visible.fulfill() }
+            }
+        }
+        await fulfillment(of: [started, visible], timeout: 3)
+        old.cancel()
+        let next = StubMediaProvider(id: "next")
+        next.searchItems = [item("new", .movie, provider: next.id)]
+        try await SearchResults.search("new", providers: [next]) { page in
+            shown = page.hits().titles.map(\.ref.itemID)
+        }
+        await fulfillment(of: [cancelled], timeout: 3)
+        _ = await old.result
+        XCTAssertEqual(shown, ["new"])
+    }
+
+    @MainActor
+    func test_titlesAppearBeforeShelvesAndAreNotAppendedTwice() async {
+        let title = item("title", .movie, provider: "plex:a")
+        let other = item("other", .movie, provider: "plex:a")
+        let source = SearchResults.Source(name: "Plex") { publish in
+            var hits = SearchHits(titles: [title])
+            await publish(.init(hits: hits, music: []))
+            hits.shelves = [SearchShelf(kind: .genre, name: "Drama", items: [other])]
+            return .init(hits: hits, music: [])
+        }
+        var counts: [[Int]] = []
+        _ = await SearchResults.run([source]) { page in
+            let hits = page.hits()
+            counts.append([hits.titles.count, hits.shelves.count])
+        }
+        XCTAssertEqual(counts, [[0, 0], [1, 0], [1, 1]])
+    }
+
     func test_search_asksEveryProvider_inOrder_titlesOnly_eachOnce() async throws {
         let plex = StubMediaProvider(id: "plex:a", kind: .plex)
         plex.searchItems = [item("m1", .movie, provider: "plex:a"), item("c1", .collection, provider: "plex:a"),

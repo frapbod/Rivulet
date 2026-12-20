@@ -392,15 +392,14 @@ final class JellyfinBrowseSurfaceTests: XCTestCase {
         XCTAssertEqual(PlexHomeViewController.interleave([], jellyfin).map(\.ref.itemID), ["j1"])
     }
 
-    func test_searchError_onlyWhenNothingCameBack() {
-        let down: Result<Bool, Error> = .failure(URLError(.timedOut))
-        let found: Result<Bool, Error> = .success(true)
-        let none: Result<Bool, Error> = .success(false)
-        XCTAssertNil(PlexHomeViewController.searchErrorMessage(plex: down, otherServers: found),
-                     "one server down must not hide the other's results")
-        XCTAssertNotNil(PlexHomeViewController.searchErrorMessage(plex: down, otherServers: none),
-                        "'No results' would be a lie while a server is down")
-        XCTAssertNil(PlexHomeViewController.searchErrorMessage(plex: .success(false), otherServers: none))
+    func test_searchFailedServerIsNamedEvenWhenOtherServerFindsNothing() {
+        var page = SearchResults.Snapshot(names: ["Plex", "Jellyfin"])
+        page.failures[0] = URLError(.timedOut)
+        page.finished = [0, 1]
+        page.answers[1] = .init(hits: SearchHits(), music: [])
+        XCTAssertNil(page.error)
+        XCTAssertTrue(page.status.contains("Plex"))
+        XCTAssertFalse(page.status.contains("Jellyfin"))
     }
 
     // MARK: - Home hero
