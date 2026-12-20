@@ -40,33 +40,95 @@ nonisolated enum SearchResults {
 
     static let kinds: Set<MediaKind> = [.movie, .show, .season, .episode]
 
-    /// Every server's hits, the selected server's first. A failing server loses only its own
-    /// results; with every server failing the first error is thrown. Titles each once.
-    static func search(_ query: String, providers: [any MediaProvider]) async throws -> SearchHits {
-        let answers = await withTaskGroup(of: (Int, Result<SearchHits, Error>).self) { group in
-            for (index, provider) in providers.enumerated() {
-                group.addTask {
-                    do { return (index, .success(try await provider.searchHits(query, inLibraries: nil))) } catch { return (index, .failure(error)) }
-                }
-            }
-            return await group.reduce(into: [Int: Result<SearchHits, Error>]()) { $0[$1.0] = $1.1 }
+    typealias Answer = PlexHubSearch.Answer
+    typealias Publish = @MainActor @Sendable (Answer) -> Void
+
+    struct Source: Sendable {
+        let name: String
+        let load: @Sendable (@escaping Publish) async throws -> Answer
+
+        init(name: String, load: @escaping @Sendable (@escaping Publish) async throws -> Answer) {
+            self.name = name
+            self.load = load
         }
-        var failures: [Error] = []
-        var merged = SearchHits()
-        for index in providers.indices {
-            switch answers[index] {
-            case .success(let hits):
-                merged.titles += hits.titles
+
+        @MainActor init(_ provider: any MediaProvider, query: String, libraries: [String]? = nil) {
+            self.init(name: provider.displayName) { publish in
+                if let plex = provider as? PlexProvider {
+                    return try await plex.searchAnswer(query, inLibraries: libraries, publish: publish)
+                }
+                let hits = try await provider.searchHits(query, inLibraries: libraries)
+                return Answer(hits: hits, music: [])
+            }
+        }
+    }
+
+    /// Slots stay in provider order even when the last server answers first.
+    struct Snapshot: Sendable {
+        let names: [String]
+        var answers: [Int: Answer] = [:]
+        var finished: Set<Int> = []
+        var failures: [Int: Error] = [:]
+
+        var error: Error? { failures.count == names.count ? failures[0] : nil }
+        var status: String {
+            names.indices.compactMap { i -> String? in
+                if failures[i] != nil { return String(localized: "\(names[i]) unavailable") }
+                if !finished.contains(i) { return String(localized: "Searching \(names[i])…") }
+                return nil
+            }.joined(separator: " · ")
+        }
+
+        func hits(from start: Int = 0) -> SearchHits {
+            var merged = SearchHits()
+            var seen = Set<MediaItemRef>()
+            for i in names.indices.dropFirst(start) {
+                guard let hits = answers[i]?.hits else { continue }
+                merged.titles += hits.titles.filter { kinds.contains($0.kind) && seen.insert($0.ref).inserted }
                 merged.people += hits.people
                 merged.shelves += hits.shelves
-            case .failure(let error): failures.append(error)
-            case nil: break
+            }
+            return merged
+        }
+    }
+
+    /// Structured children inherit cancellation from the page's query task. Check again
+    /// on the UI actor because a transport may still return after cancellation.
+    @MainActor static func run(_ sources: [Source], update: @escaping @MainActor (Snapshot) -> Void) async -> Snapshot {
+        var page = Snapshot(names: sources.map(\.name))
+        guard !Task.isCancelled else { return page }
+        update(page)
+        await withTaskGroup(of: Void.self) { group in
+            for (index, source) in sources.enumerated() {
+                group.addTask { @MainActor in
+                    guard !Task.isCancelled else { return }
+                    do {
+                        let answer = try await source.load { partial in
+                            guard !Task.isCancelled else { return }
+                            page.answers[index] = partial
+                            update(page)
+                        }
+                        guard !Task.isCancelled else { return }
+                        page.answers[index] = answer
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        page.failures[index] = error
+                    }
+                    page.finished.insert(index)
+                    update(page)
+                }
             }
         }
-        if failures.count == providers.count, let first = failures.first { throw first }
-        var seen = Set<MediaItemRef>()
-        merged.titles = merged.titles.filter { kinds.contains($0.kind) && seen.insert($0.ref).inserted }
-        return merged
+        return page
+    }
+
+    @MainActor @discardableResult
+    static func search(_ query: String, providers: [any MediaProvider],
+                       update: @escaping @MainActor @Sendable (Snapshot) -> Void = { _ in }) async throws -> SearchHits {
+        let page = await run(providers.map { Source($0, query: query) }, update: update)
+        try Task.checkCancellation()
+        if let error = page.error { throw error }
+        return page.hits()
     }
 
     /// Per server: Movies, TV Shows, each collection and genre shelf, People, Episodes. With

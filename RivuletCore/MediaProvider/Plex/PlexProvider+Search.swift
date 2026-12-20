@@ -5,11 +5,16 @@ import Foundation
 
 extension PlexProvider {
     func searchHits(_ query: String, inLibraries libraryIDs: [String]?) async throws -> SearchHits {
+        try await searchAnswer(query, inLibraries: libraryIDs, publish: { _ in }).hits
+    }
+
+    func searchAnswer(_ query: String, inLibraries libraryIDs: [String]?,
+                      publish: @escaping SearchResults.Publish) async throws -> PlexHubSearch.Answer {
         try await plexCall {
             try await PlexHubSearch.search(
                 query, serverURL: serverURL, token: authToken, providerID: id,
-                visibleSections: libraryIDs.map { Set($0.compactMap(Int.init)) }, network: networkManager
-            ).hits
+                visibleSections: libraryIDs.map { Set($0.compactMap(Int.init)) }, network: networkManager, publish: publish
+            )
         }
     }
 
