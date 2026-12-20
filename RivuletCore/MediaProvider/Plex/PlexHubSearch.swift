@@ -18,14 +18,24 @@ nonisolated enum PlexHubSearch {
 
     /// `visibleSections` nil keeps every library.
     static func search(_ query: String, serverURL: String, token: String, providerID: String,
-                       visibleSections: Set<Int>?, network: PlexNetworkManager = .shared) async throws -> Answer {
+                       visibleSections: Set<Int>?, network: PlexNetworkManager = .shared,
+                       publish: @escaping SearchResults.Publish = { _ in }) async throws -> Answer {
         let hubs = try await fetch(query, serverURL: serverURL, token: token, network: network)
         let parsed = parse(hubs, query: query, visibleSections: visibleSections)
         let headers = network.plexHeaders(authToken: token)
         let map = { (meta: PlexMetadata) in
             PlexMediaMapper.item(meta, providerID: providerID, serverURL: serverURL, authToken: token)
         }
-        let shelves = await withTaskGroup(of: (Int, SearchShelf?).self) { group in
+        let hits = SearchHits(
+            titles: SearchRank.ranked(parsed.titles.map(map), query: query),
+            people: parsed.people.map { personTag in
+                person(personTag, serverURL: serverURL, token: token, providerID: providerID)
+            })
+        var answer = Answer(hits: hits, music: parsed.music)
+        guard !parsed.shelves.isEmpty else { return answer }
+        try Task.checkCancellation()
+        await publish(answer)
+        await withTaskGroup(of: (Int, SearchShelf?).self) { group in
             for (index, source) in parsed.shelves.enumerated() {
                 group.addTask {
                     let metas = await shelfItems(source, serverURL: serverURL, headers: headers, network: network)
@@ -33,15 +43,16 @@ nonisolated enum PlexHubSearch {
                     return (index, items.isEmpty ? nil : SearchShelf(kind: source.kind, name: source.name, items: items))
                 }
             }
-            return await group.reduce(into: [Int: SearchShelf]()) { $0[$1.0] = $1.1 }
+            var shelves: [Int: SearchShelf] = [:]
+            for await (index, shelf) in group {
+                guard !Task.isCancelled, let shelf else { continue }
+                shelves[index] = shelf
+                answer.hits.shelves = parsed.shelves.indices.compactMap { shelves[$0] }
+                await publish(answer)
+            }
         }
-        let hits = SearchHits(
-            titles: SearchRank.ranked(parsed.titles.map(map), query: query),
-            people: parsed.people.map { personTag in
-                person(personTag, serverURL: serverURL, token: token, providerID: providerID)
-            },
-            shelves: parsed.shelves.indices.compactMap { shelves[$0] })
-        return Answer(hits: hits, music: parsed.music)
+        try Task.checkCancellation()
+        return answer
     }
 
     static func fetch(_ query: String, serverURL: String, token: String,
