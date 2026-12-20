@@ -38,8 +38,13 @@ struct IOSPlexSearchView: View {
     @State private var isSearching = false
     @State private var error: String?
 
+    @State private var serverStatus = ""
+
     var body: some View {
         content
+            .safeAreaInset(edge: .top) {
+                if !serverStatus.isEmpty { Text(serverStatus).font(.callout).foregroundStyle(.secondary) }
+            }
             .navigationTitle("Search")
             .searchable(text: $query, prompt: browse.hasServers
                         ? String(localized: "Movies, Shows, People, and More")
@@ -399,12 +404,13 @@ struct IOSPlexSearchView: View {
         let value = trimmedQuery
         let revision = searchRevision
         error = nil
+        serverStatus = ""
+        results = SearchHits()
+        requestable = []
+        guesses = []
+        liveResults = []
+        liveChannels = []
         guard !value.isEmpty, browse.hasServers || hasLiveTV else {
-            results = SearchHits()
-            guesses = []
-            liveResults = []
-            liveChannels = []
-            requestable = []
             isSearching = false
             return
         }
@@ -428,29 +434,27 @@ struct IOSPlexSearchView: View {
             if liveStore.programSearchToken != guide { await refreshLiveResults() }
             return
         }
-        async let seerr = SeerrCatalog.search(value)
+        async let seerr: Void = showRequestable(value, revision: revision)
         var libraryError: String?
         do {
-            let hits = try await SearchResults.search(value, providers: browse.searchProviders)
+            try await SearchResults.search(value, providers: browse.searchProviders) { page in
+                guard !Task.isCancelled, revision == searchRevision, value == trimmedQuery else { return }
+                serverStatus = page.status
+                results = page.hits()
+            }
             guard !Task.isCancelled, revision == searchRevision, value == trimmedQuery else { return }
-            results = hits
             #if DEBUG
             results.titles = IOSScreenshotMode.demoItems(results.titles, libraries: browse.libraries)
             #endif
         } catch {
             // A newer keystroke cancelled this request; the next task owns the state.
-            if Task.isCancelled || isCancellationError(error) { return }
-            guard revision == searchRevision, value == trimmedQuery else { return }
-            results = SearchHits()
+            if Task.isCancelled || revision != searchRevision || value != trimmedQuery { return }
             libraryError = error.localizedDescription
         }
         async let guessing: Void = findGuesses(value)
-        // Seerr answers on its own time; its section joins the results when it does.
-        let found = await seerr
+        await seerr
         guard !Task.isCancelled, revision == searchRevision, value == trimmedQuery else { return }
-        requestable = found
-        if SeerrCatalog.takeExpiryNotice() { showExpiry = true }
-        error = SeerrCatalog.searchError(libraryError, titles: found)
+        error = SeerrCatalog.searchError(libraryError, titles: requestable)
         isSearching = false
         // The guide moved on while the servers answered.
         if liveStore.programSearchToken != guide { await refreshLiveResults() }
@@ -474,6 +478,14 @@ struct IOSPlexSearchView: View {
             isGuessing = false
         }
         if !found, !Task.isCancelled { guesses = [] }
+    }
+
+    /// Seerr answers on its own time; its section joins the results when it does.
+    private func showRequestable(_ value: String, revision: Int) async {
+        let found = await SeerrCatalog.search(value)
+        guard !Task.isCancelled, revision == searchRevision, value == trimmedQuery else { return }
+        requestable = found
+        if SeerrCatalog.takeExpiryNotice() { showExpiry = true }
     }
 }
 
