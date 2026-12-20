@@ -98,7 +98,8 @@ final class PlexHubSearchTests: XCTestCase {
         let answer = try await PlexHubSearch.search("christmas", serverURL: "http://s", token: "t",
                                                    providerID: "plex:m", visibleSections: nil,
                                                    network: HubNetwork()) { partial in
-            XCTAssertEqual(partial.hits.titles.count, 4)
+            XCTAssertEqual(partial.hits.titles.map(\.title),
+                           ["Christmas Vacation", "Christmas Party", "1991 Christmas"])
             XCTAssertEqual(partial.music.count, 1)
             counts.append(partial.hits.shelves.count)
         }
