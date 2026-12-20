@@ -35,8 +35,13 @@ struct IOSPlexSearchView: View {
     @State private var isSearching = false
     @State private var error: String?
 
+    @State private var serverStatus = ""
+
     var body: some View {
         content
+            .safeAreaInset(edge: .top) {
+                if !serverStatus.isEmpty { Text(serverStatus).font(.callout).foregroundStyle(.secondary) }
+            }
             .navigationTitle("Search")
             .searchable(text: $query, prompt: "Movies, Shows, People, and More")
             .searchScopes($scope) {
@@ -147,8 +152,9 @@ struct IOSPlexSearchView: View {
     private func search() async {
         let value = trimmedQuery
         error = nil
+        serverStatus = ""
+        results = SearchHits()
         guard !value.isEmpty, browse.hasServers else {
-            results = SearchHits()
             isSearching = false
             return
         }
@@ -156,13 +162,18 @@ struct IOSPlexSearchView: View {
         try? await Task.sleep(for: .milliseconds(300))
         guard !Task.isCancelled else { return }
         do {
-            results = try await SearchResults.search(value, providers: browse.searchProviders)
+            try await SearchResults.search(value, providers: browse.searchProviders) { page in
+                guard value == trimmedQuery, !Task.isCancelled else { return }
+                serverStatus = page.status
+                results = page.hits()
+            }
+            guard value == trimmedQuery, !Task.isCancelled else { return }
             #if DEBUG
             results.titles = IOSScreenshotMode.demoItems(results.titles, libraries: browse.libraries)
             #endif
         } catch {
             // A newer keystroke cancelled this request; the next task owns the state.
-            if Task.isCancelled || isCancellationError(error) { return }
+            if value != trimmedQuery || Task.isCancelled { return }
             self.error = error.localizedDescription
         }
         isSearching = false
