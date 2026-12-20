@@ -311,21 +311,45 @@ final class MusicGaplessTests: XCTestCase {
 
     // MARK: - Shuffle and edits
 
-    func test_toggling_shuffle_drops_the_queued_track_only_when_the_next_one_changes() async {
-        queue.playShuffled(tracks: (1...20).map { track("\($0)") })
-        await until { self.queue.playbackState == .playing }
-        queue.duration = 240
+    private func prepareShuffled(current: Int, upcoming: [String]) async {
+        await play([track("1"), track("2"), track("3")], from: current)
+        // Pin the shuffled order before preparing, keeping the original album for unshuffle.
+        queue.isShuffled = true
+        queue.history = []
+        queue.queue = upcoming.map { track($0) }
         await enterLeadWindow()
-        let before = queue.queue.first?.ref
+        XCTAssertEqual(player.enqueued, Array(upcoming.prefix(1)))
+    }
 
+    func test_unshuffle_keeps_the_same_next_track() async {
+        await prepareShuffled(current: 0, upcoming: ["2", "3"])
         queue.toggleShuffle()
 
-        XCTAssertEqual(player.dropped, before == queue.queue.first?.ref ? 0 : 1)
-        if player.dropped == 1 {
-            queue.currentTime = 230
-            await queue.prepareNextIfDue()?.value
-            XCTAssertEqual(player.enqueued.last, queue.queue.first?.ref.itemID)
-        }
+        XCTAssertEqual(player.dropped, 0)
+        XCTAssertTrue(player.queuedItem)
+        XCTAssertEqual(queue.queue.first?.ref.itemID, "2")
+    }
+
+    func test_unshuffle_replaces_a_changed_next_track() async {
+        await prepareShuffled(current: 0, upcoming: ["3", "2"])
+        queue.toggleShuffle()
+
+        XCTAssertEqual(player.dropped, 1)
+        XCTAssertFalse(player.queuedItem)
+        await enterLeadWindow()
+        XCTAssertEqual(player.enqueued, ["3", "2"])
+        XCTAssertTrue(player.queuedItem)
+    }
+
+    func test_unshuffle_on_the_last_album_track_drops_without_replacing() async {
+        await prepareShuffled(current: 2, upcoming: ["1", "2"])
+        queue.toggleShuffle()
+
+        XCTAssertTrue(queue.queue.isEmpty)
+        XCTAssertEqual(player.dropped, 1)
+        await enterLeadWindow()
+        XCTAssertFalse(player.queuedItem)
+        XCTAssertEqual(player.enqueued, ["1"])
     }
 
     func test_play_next_replaces_the_queued_track() async {
