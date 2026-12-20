@@ -78,6 +78,34 @@ final class PlexHubSearchTests: XCTestCase {
     ]}}
     """
 
+    private final class HubNetwork: PlexNetworkManager, @unchecked Sendable {
+        override func request<T: Decodable & Sendable>(
+            _ url: URL, method: String = "GET", headers: [String: String] = [:],
+            body: Data? = nil, timeout: TimeInterval? = nil
+        ) async throws -> T {
+            let response = url.path == "/hubs/search" ? PlexHubSearchTests.json : """
+            {"MediaContainer":{"size":1,"Metadata":[
+              {"ratingKey":"42","type":"movie","title":"Holiday","librarySectionID":1}
+            ]}}
+            """
+            return try JSONDecoder().decode(T.self, from: Data(response.utf8))
+        }
+    }
+
+    @MainActor
+    func test_hubsPublishTitlesThenEachShelfInTurn() async throws {
+        var counts: [Int] = []
+        let answer = try await PlexHubSearch.search("christmas", serverURL: "http://s", token: "t",
+                                                   providerID: "plex:m", visibleSections: nil,
+                                                   network: HubNetwork()) { partial in
+            XCTAssertEqual(partial.hits.titles.count, 4)
+            XCTAssertEqual(partial.music.count, 1)
+            counts.append(partial.hits.shelves.count)
+        }
+        XCTAssertEqual(counts, [0, 1, 2])
+        XCTAssertEqual(answer.hits.shelves.map(\.kind), [.collection, .genre])
+    }
+
     private func hubs() throws -> [PlexHubSearch.Hub] {
         try JSONDecoder().decode(PlexHubSearch.Container.self, from: Data(Self.json.utf8)).MediaContainer.Hub ?? []
     }
