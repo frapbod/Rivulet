@@ -242,6 +242,7 @@ final class SearchStateCell: UICollectionViewCell {
 
     enum State {
         case searching
+        case servers(String)
         case error(message: String)
         case noResults
 
@@ -316,7 +317,8 @@ final class SearchStateCell: UICollectionViewCell {
         contentView.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 140),
+            stack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 16),
+            stack.widthAnchor.constraint(lessThanOrEqualTo: contentView.widthAnchor),
             stack.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
             stack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -40)
         ])
@@ -329,7 +331,16 @@ final class SearchStateCell: UICollectionViewCell {
     }
 
     func configure(state: State) {
+        titleLabel.isHidden = false
         switch state {
+        case .servers(let status):
+            spinner.stopAnimating()
+            spinner.isHidden = true
+            iconView.isHidden = true
+            titleLabel.isHidden = true
+            messageLabel.text = status
+            messageLabel.isHidden = false
+            retryButton.isHidden = true
         case .searching:
             spinner.isHidden = false
             spinner.startAnimating()
@@ -337,16 +348,15 @@ final class SearchStateCell: UICollectionViewCell {
             titleLabel.text = String(localized: "Searching")
             messageLabel.isHidden = true
             retryButton.isHidden = true
-        case .error:
+        case .error(let message):
             spinner.stopAnimating()
             spinner.isHidden = true
             iconView.isHidden = false
             iconView.image = UIImage(systemName: "exclamationmark.triangle")?
                 .withConfiguration(UIImage.SymbolConfiguration(pointSize: 48, weight: .light))
-            // The Apple TV app's wording.
             titleLabel.text = String(localized: "Search Not Available")
             messageLabel.isHidden = false
-            messageLabel.text = String(localized: "This request wasn’t completed. Wait a moment and try again.")
+            messageLabel.text = message
             retryButton.isHidden = false
         case .noResults:
             spinner.stopAnimating()
