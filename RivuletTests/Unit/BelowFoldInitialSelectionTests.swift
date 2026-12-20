@@ -80,19 +80,17 @@ struct BelowFoldInitialSelectionTests {
         let window = UIWindow(windowScene: scene)
         window.frame = view.frame
         window.windowLevel = .alert
-        let presenter = UIViewController()
-        window.rootViewController = presenter
+        window.rootViewController = host
         window.makeKeyAndVisible()
         defer { window.isHidden = true; previousWindow?.makeKey() }
-        host.modalPresentationStyle = .fullScreen
-        await withCheckedContinuation { continuation in
-            presenter.present(host, animated: false) { continuation.resume() }
-        }
-        defer { presenter.dismiss(animated: false) }
         try await load(view, item: item("show", .show), full: false)
         view.layoutIfNeeded()
         let focus = try #require(UIFocusSystem.focusSystem(for: window))
-        try await waitUntil { focus.focusedItem === anchor }
+        try await waitUntil {
+            host.setNeedsFocusUpdate()
+            host.updateFocusIfNeeded()
+            return focus.focusedItem === anchor
+        }
         let collection = try #require(view.subviews.compactMap { $0 as? FocusScrollControlledCollectionView }.first)
         let target = IndexPath(item: 21, section: 0)
         let cell = try #require(collection.cellForItem(at: target))
