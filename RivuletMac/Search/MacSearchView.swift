@@ -32,15 +32,26 @@ struct MacSearchView: View {
     @EnvironmentObject private var browse: BrowseStore
     @Environment(\.macOpen) private var open
     @AppStorage("macRecentSearches") private var recentsRaw = ""
+    private struct SearchID: Equatable {
+        let query: String
+        let retry: Int
+    }
+
     @State private var query = ""
+    @State private var retryRevision = 0
     @State private var scope = Scope.all
     @State private var results = SearchHits()
     @State private var isSearching = false
     @State private var error: String?
     @FocusState private var fieldFocused: Bool
 
+    @State private var serverStatus = ""
+
     var body: some View {
         content
+            .safeAreaInset(edge: .top) {
+                if !serverStatus.isEmpty { Text(serverStatus).font(.callout).foregroundStyle(.secondary) }
+            }
             .navigationTitle("Search")
             .searchable(text: $query, prompt: "Movies, Shows, People, and More")
             .searchFocused($fieldFocused)
@@ -48,7 +59,10 @@ struct MacSearchView: View {
                 ForEach(Scope.allCases) { Text($0.title).tag($0) }
             }
             .onSubmit(of: .search) { remember(trimmedQuery) }
-            .task(id: query) { MacExtrasStage.search(query); await search() }
+            .task(id: SearchID(query: query, retry: retryRevision)) {
+                MacExtrasStage.search(query)
+                await search()
+            }
             .onAppear { fieldFocused = true }
             .onReceive(NotificationCenter.default.publisher(for: .macFocusSearch)) { _ in fieldFocused = true }
             // Opening a result pushes over this view; that is when the query counts as a recent search.
@@ -60,7 +74,7 @@ struct MacSearchView: View {
         if trimmedQuery.isEmpty {
             recentSearches
         } else if let error {
-            MacErrorView(title: "Couldn’t Search", message: error) { await search() }
+            MacErrorView(title: "Couldn’t Search", message: error) { retryRevision += 1 }
         } else if groups.isEmpty {
             if isSearching {
                 ProgressView()
@@ -159,8 +173,9 @@ struct MacSearchView: View {
     private func search() async {
         let value = trimmedQuery
         error = nil
+        serverStatus = ""
+        results = SearchHits()
         guard !value.isEmpty, browse.hasServers else {
-            results = SearchHits()
             isSearching = false
             return
         }
@@ -168,10 +183,14 @@ struct MacSearchView: View {
         try? await Task.sleep(for: .milliseconds(300))
         guard !Task.isCancelled else { return }
         do {
-            results = try await SearchResults.search(value, providers: browse.searchProviders)
+            try await SearchResults.search(value, providers: browse.searchProviders) { page in
+                guard value == trimmedQuery, !Task.isCancelled else { return }
+                serverStatus = page.status
+                results = page.hits()
+            }
+            guard value == trimmedQuery, !Task.isCancelled else { return }
         } catch {
-            // A newer keystroke cancelled this request; the next task owns the state.
-            if Task.isCancelled || isCancellationError(error) { return }
+            if value != trimmedQuery || Task.isCancelled { return }
             self.error = error.localizedDescription
         }
         isSearching = false
