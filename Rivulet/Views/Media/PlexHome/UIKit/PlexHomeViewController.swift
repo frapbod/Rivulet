@@ -1140,8 +1140,16 @@ final class PlexHomeViewController: UIViewController {
     /// The selected results tab, and the tabs the bar offers (empty: no bar).
     private var searchTab = SearchTab.topResults
     private var searchTabs: [SearchTab] = []
-    private var isSearchLoading = false
-    private var searchError: String?
+    private var isGuidePending = false
+    private var serverStatus = ""
+    private var libraryError: String?
+    private var isSeerrPending = false
+    /// A library outage takes over the page only once Seerr has nothing to show either.
+    private var searchError: String? {
+        guard !isGuidePending, liveSearchChannels.isEmpty, liveSearchResults.isEmpty,
+              bestGuesses.isEmpty, !isSeerrPending else { return nil }
+        return SeerrCatalog.searchError(libraryError, titles: seerr.titles)
+    }
     /// Seerr's Request row: titles Seerr can fetch that the library doesn't have.
     private lazy var seerr = SeerrSearchResults { [weak self] in
         guard let self else { return }
@@ -1183,7 +1191,7 @@ final class PlexHomeViewController: UIViewController {
 
     private var isAwaitingSearchResults: Bool {
         guard trimmedSearchQuery.count >= Self.searchMinQueryLength else { return false }
-        return isSearchLoading || isGuessing || lastSubmittedQuery != trimmedSearchQuery
+        return isGuidePending || isSeerrPending || isGuessing || lastSubmittedQuery != trimmedSearchQuery
     }
 
     /// Recently Searched is the items you OPENED from search, not the queries
@@ -1227,30 +1235,26 @@ final class PlexHomeViewController: UIViewController {
         // that is actually visible.
         scrollToContentTop()
 
-        guard trimmed.count >= Self.searchMinQueryLength else {
-            searchTask?.cancel()
-            searchToken += 1
-            isSearchLoading = false
-            searchError = nil
-            plexSearchHits = SearchHits()
-            plexSearchMusic = []
-            otherServersSearchHits = SearchHits()
-            liveSearchResults = []
-            liveSearchChannels = []
-            findGuesses("", titles: [], token: searchToken)
-            showsAllSearchChannels = false
-            searchTab = .topResults
-            seerr.apply([])
-            lastSubmittedQuery = ""
-            applySnapshot(animated: false)
-            return
-        }
-
         searchTask?.cancel()
         searchToken += 1
-        let currentToken = searchToken
-        // Re-render now: "Searching" shows only when there are no results to keep.
+        liveSearchResults = []
+        liveSearchChannels = []
+        findGuesses("", titles: [], token: searchToken)
+        showsAllSearchChannels = false
+        searchTab = .topResults
+        isGuidePending = false
+        serverStatus = ""
+        libraryError = nil
+        isSeerrPending = false
+        seerr.apply([])
+        plexSearchHits = SearchHits()
+        plexSearchMusic = []
+        otherServersSearchHits = SearchHits()
+        lastSubmittedQuery = ""
         applySnapshot(animated: false)
+        reconfigureVisibleSearchCells()
+        guard trimmed.count >= Self.searchMinQueryLength else { return }
+        let currentToken = searchToken
         searchTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: Self.searchDebounceNs)
             if Task.isCancelled { return }
@@ -1287,65 +1291,6 @@ final class PlexHomeViewController: UIViewController {
         return mixed
     }
 
-    /// An error only when no server returned anything: one server down must
-    /// not hide the other's results, and "No results" must not show while a
-    /// server failed.
-    /// Each result says whether that side found anything.
-    static func searchErrorMessage(plex: Result<Bool, Error>, otherServers: Result<Bool, Error>) -> String? {
-        guard !((try? plex.get()) ?? false), !((try? otherServers.get()) ?? false) else { return nil }
-        if case .failure(let error) = plex { return error.localizedDescription }
-        if case .failure(let error) = otherServers { return error.localizedDescription }
-        return nil
-    }
-
-    /// The selected server through `/hubs/search`, limited to the visible libraries. Not signed
-    /// in is an empty answer, not a failure.
-    private func plexSearch(_ query: String) async -> Result<PlexHubSearch.Answer, Error> {
-        guard let serverURL = authManager.selectedServerURL,
-              let authToken = authManager.selectedServerToken else { return .success(.init(hits: SearchHits(), music: [])) }
-        let keys = PlexLibraryVisibilityFilter.normalizedKeySet(dataStore.visibleLibraries.map { $0.key })
-        // No libraries yet (a cold launch) keeps every one, as Home does.
-        let visible = keys.isEmpty ? nil : Set(keys.compactMap(Int.init))
-        let providerID = MediaProviderRegistry.shared.plexProvider?.id ?? "plex:\(serverURL)"
-        do {
-            return .success(try await PlexHubSearch.search(query, serverURL: serverURL, token: authToken,
-                                                           providerID: providerID, visibleSections: visible))
-        } catch {
-            return .failure(error)
-        }
-    }
-
-    /// Every other server, searched at once. One server down only loses its
-    /// own results; a failure counts only when every server failed.
-    private func otherServersSearch(_ query: String) async -> Result<SearchHits, Error> {
-        let store = ServerDataStore.shared
-        let providers = store.sources.compactMap { MediaProviderRegistry.shared.provider(for: $0.providerID) }
-        guard !providers.isEmpty else { return .success(SearchHits()) }
-        let results = await withTaskGroup(of: (Int, Result<SearchHits, Error>).self) { group in
-            for (index, provider) in providers.enumerated() {
-                let all = store.libraries.filter { $0.providerID == provider.id }
-                let visible = store.visibleLibraries.filter { $0.providerID == provider.id }.map(\.id)
-                group.addTask {
-                    do {
-                        // Hidden libraries' results stay out, as they do for Plex.
-                        return (index, .success(try await provider.searchHits(
-                            query, inLibraries: visible.count < all.count ? visible : nil)))
-                    } catch {
-                        return (index, .failure(error))
-                    }
-                }
-            }
-            return await group.reduce(into: [:]) { $0[$1.0] = $1.1 }.sorted { $0.key < $1.key }.map(\.value)
-        }
-        let found = results.compactMap { try? $0.get() }
-        if found.isEmpty, case .failure(let error)? = results.first { return .failure(error) }
-        return .success(found.reduce(into: SearchHits()) { merged, hits in
-            merged.titles += hits.titles
-            merged.people += hits.people
-            merged.shelves += hits.shelves
-        })
-    }
-
     /// A source came or went: the page may now be searchable (or no longer), and a query typed
     /// before is searched again against what is there now.
     private func searchSourcesChanged() {
@@ -1362,75 +1307,77 @@ final class PlexHomeViewController: UIViewController {
     /// servers are not asked again. A search in flight picks the new guide up itself.
     private func refreshLiveSearchResults() {
         let trimmed = trimmedSearchQuery
-        guard trimmed.count >= Self.searchMinQueryLength, !isSearchLoading,
+        guard trimmed.count >= Self.searchMinQueryLength, !isGuidePending,
               lastSubmittedQuery == trimmed else { return }
         let token = searchToken
-        Task { [weak self] in
-            guard let self else { return }
-            async let channels = self.liveSearcher.channels(trimmed)
-            async let programs = self.liveSearcher.search(trimmed, limit: LiveProgramSearch.liveTabLimit)
-            let (foundChannels, results) = await (channels, programs)
-            guard token == self.searchToken, self.trimmedSearchQuery == trimmed else { return }
-            let wasEmpty = self.liveSearchResults.isEmpty && self.liveSearchChannels.isEmpty
-            self.liveSearchResults = results
-            self.liveSearchChannels = foundChannels
-            let isEmpty = results.isEmpty && foundChannels.isEmpty
-            if !isEmpty { self.searchError = nil }
-            if wasEmpty && isEmpty { return }
-            self.applySnapshot(animated: false)
-            self.reconfigureVisibleSearchCells()
-        }
+        Task { [weak self] in await self?.showGuide(trimmed, token: token) }
+    }
+
+    private func showGuide(_ query: String, token: Int) async {
+        let guide = LiveTVDataStore.shared.programSearchToken
+        async let channels = liveSearcher.channels(query)
+        async let programs = liveSearcher.search(query, limit: LiveProgramSearch.liveTabLimit)
+        let (foundChannels, results) = await (channels, programs)
+        guard token == searchToken, !Task.isCancelled else { return }
+        isGuidePending = false
+        liveSearchResults = results
+        liveSearchChannels = foundChannels
+        applySnapshot(animated: false)
+        reconfigureVisibleSearchCells()
+        if LiveTVDataStore.shared.programSearchToken != guide { refreshLiveSearchResults() }
     }
 
     private func performSearch(query: String, token: Int) async {
-        let hasServer = authManager.selectedServerToken != nil || ServerDataStore.shared.isSignedIn
-        // Only the guide already loaded is searched: Search never loads more of it. A source whose
-        // guide is still loading answers nothing for now; `refreshLiveSearchResults` fills it in.
-        guard hasServer || !LiveTVDataStore.shared.sources.isEmpty else { return }
+        guard token == searchToken, !Task.isCancelled else { return }
+        var sources: [SearchResults.Source] = []
+        if let url = authManager.selectedServerURL, let auth = authManager.selectedServerToken {
+            let keys = PlexLibraryVisibilityFilter.normalizedKeySet(dataStore.visibleLibraries.map { $0.key })
+            let visible = keys.isEmpty ? nil : Set(keys.compactMap(Int.init))
+            let plex = MediaProviderRegistry.shared.plexProvider
+            let id = plex?.id ?? "plex:\(url)"
+            sources.append(.init(name: plex?.displayName ?? "Plex") { publish in
+                try await PlexHubSearch.search(query, serverURL: url, token: auth, providerID: id,
+                                               visibleSections: visible, publish: publish)
+            })
+        }
+        let hasSelected = !sources.isEmpty
+        let store = ServerDataStore.shared
+        for source in store.sources {
+            guard let provider = MediaProviderRegistry.shared.provider(for: source.providerID) else { continue }
+            let all = store.libraries.filter { $0.providerID == provider.id }
+            let visible = store.visibleLibraries.filter { $0.providerID == provider.id }.map(\.id)
+            sources.append(.init(provider, query: query, libraries: visible.count < all.count ? visible : nil))
+        }
+        isGuidePending = true
+        async let guide: Void = showGuide(query, token: token)
+        isSeerrPending = SeerrCatalog.isAvailable
+        async let requestable: Void = showRequestable(query: query, token: token)
+        _ = await SearchResults.run(sources) { [weak self] page in
+            guard let self, token == self.searchToken else { return }
+            let selected = hasSelected ? page.answers[0] : nil
+            self.plexSearchHits = selected?.hits ?? SearchHits()
+            self.plexSearchMusic = selected?.music ?? []
+            self.otherServersSearchHits = page.hits(from: hasSelected ? 1 : 0)
+            self.serverStatus = page.status
+            self.libraryError = page.error?.localizedDescription
+            self.lastSubmittedQuery = query
+            if page.finished.count == page.names.count {
+                self.findGuesses(query, titles: self.plexSearchHits.titles + self.otherServersSearchHits.titles, token: token)
+            }
+            self.applySnapshot(animated: false)
+            self.reconfigureVisibleSearchCells()
+        }
+        _ = await (guide, requestable)
+    }
 
-        isSearchLoading = true
-        searchError = nil
-        let guide = LiveTVDataStore.shared.programSearchToken
-
-        async let channels = liveSearcher.channels(query)
-        async let live = liveSearcher.search(query, limit: LiveProgramSearch.liveTabLimit)
-        async let plex = hasServer ? plexSearch(query) : .success(.init(hits: SearchHits(), music: []))
-        async let others = hasServer ? otherServersSearch(query) : .success(SearchHits())
-        async let requestable = seerr.fetch(query)
-        let (channelResults, liveResults, plexResult, othersResult) = await (channels, live, plex, others)
-        guard token == searchToken else { return }
-
-        let answer = try? plexResult.get()
-        plexSearchHits = answer?.hits ?? SearchHits()
-        plexSearchMusic = answer?.music ?? []
-        otherServersSearchHits = (try? othersResult.get()) ?? SearchHits()
-        if query != lastSubmittedQuery { showsAllSearchChannels = false }
-        liveSearchChannels = channelResults
-        liveSearchResults = liveResults
-        seerr.apply([])
-        let hasHits = !plexSearchHits.isEmpty || !plexSearchMusic.isEmpty || !otherServersSearchHits.isEmpty
-            || !liveResults.isEmpty || !channelResults.isEmpty
-        isSearchLoading = !hasHits && SeerrCatalog.isAvailable
-        findGuesses(query, titles: plexSearchHits.titles + otherServersSearchHits.titles, token: token)
-        // Live TV results count as found: a server down must not hide them behind an error.
-        let libraryError = liveResults.isEmpty && channelResults.isEmpty
-            ? Self.searchErrorMessage(plex: plexResult.map { !$0.hits.isEmpty || !$0.music.isEmpty },
-                                      otherServers: othersResult.map { !$0.isEmpty })
-            : nil
-        lastSubmittedQuery = query
+    /// Seerr answers on its own time; its row joins the results when it does.
+    private func showRequestable(query: String, token: Int) async {
+        let found = await seerr.fetch(query)
+        guard token == searchToken, !Task.isCancelled else { return }
+        isSeerrPending = false
+        seerr.apply(found)
         applySnapshot(animated: false)
         reconfigureVisibleSearchCells()
-        // Seerr answers on its own time; its row joins the results when it does.
-        let found = await requestable
-        if token == searchToken {
-            isSearchLoading = false
-            seerr.apply(found)
-            searchError = SeerrCatalog.searchError(libraryError, titles: seerr.titles)
-            applySnapshot(animated: false)
-            reconfigureVisibleSearchCells()
-            // The guide moved on while the servers answered.
-            if LiveTVDataStore.shared.programSearchToken != guide { refreshLiveSearchResults() }
-        }
     }
 
     /// Looks for the title `query` describes, when no title is named like it. Its row joins the
@@ -1480,8 +1427,6 @@ final class PlexHomeViewController: UIViewController {
         if trimmedSearchQuery.count < Self.searchMinQueryLength {
             return [.searchPrompt()]
         }
-        // A request in flight keeps the previous results on screen, as the
-        // Apple TV app does; the state cell shows only with nothing to keep.
         if searchError != nil {
             return [.searchState()]
         }
@@ -1510,12 +1455,13 @@ final class PlexHomeViewController: UIViewController {
 
         // One category or none: no bar, and the page is that category in full, since a Top
         // Results grid would only show part of it. The rows without a tab of their own follow.
+        let status: [HomeSectionData] = serverStatus.isEmpty ? [] : [.searchState()]
         guard !searchTabs.isEmpty else {
             let only = SearchTab.allCases.filter { $0 != .topResults && categories.contains($0) }
-            return only.flatMap { categorySections($0, results, titled: true) }
+            return status + only.flatMap { categorySections($0, results, titled: true) }
                 + otherResultSections(results, besides: Set(results.named.map(\.ref)))
         }
-        let bar: [HomeSectionData] = [.searchTabs()]
+        let bar: [HomeSectionData] = [.searchTabs()] + status
         switch searchTab {
         case .topResults:
             let picked = SearchTopResults.pick(trimmedSearchQuery, titles: results.named,
@@ -1711,7 +1657,8 @@ final class PlexHomeViewController: UIViewController {
     }
 
     private var currentSearchState: SearchStateCell.State {
-        if let searchError { return .error(message: searchError) }
+        if searchError != nil { return .error(message: serverStatus) }
+        if !serverStatus.isEmpty { return .servers(serverStatus) }
         if isAwaitingSearchResults { return .searching }
         return .noResults
     }
