@@ -122,7 +122,9 @@ final class StubMediaProvider: MediaProvider, @unchecked Sendable {
     }
     var searchItems: [MediaItem] = []
     var searchError: Error?
+    var onSearch: (@Sendable (String) async throws -> [MediaItem])?
     func search(_ query: String) async throws -> [MediaItem] {
+        if let onSearch { return try await onSearch(query) }
         if let searchError { throw searchError }
         return searchItems
     }
