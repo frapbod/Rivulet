@@ -87,6 +87,8 @@ struct BelowFoldInitialSelectionTests {
         view.layoutIfNeeded()
         let focus = try #require(UIFocusSystem.focusSystem(for: window))
         try await waitUntil {
+            // The app's own window can take key back, and a window that is not key gets no focus.
+            if !window.isKeyWindow { window.makeKey() }
             host.setNeedsFocusUpdate()
             host.updateFocusIfNeeded()
             return focus.focusedItem === anchor
@@ -313,6 +315,7 @@ struct BelowFoldInitialSelectionTests {
         let below = details.belowFoldCollection
         let collection = try #require(below.subviews.compactMap { $0 as? FocusScrollControlledCollectionView }.first)
         try await waitUntil {
+            if !window.isKeyWindow { window.makeKey() }
             controller.setNeedsFocusUpdate()
             controller.updateFocusIfNeeded()
             let play = (controller.preferredFocusEnvironments.first as? PreviewCardView)?.actionFocusEnvironment
