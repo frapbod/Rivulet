@@ -880,6 +880,13 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     /// Quality and track reloads run one at a time, in order.
     private var streamWorkTask: Task<Void, Never>?
     private var isReloadingStream = false
+    /// A reloaded file's clock reads zero until its first frame. That is not the place to report.
+    var awaitsReloadedClock = false
+    /// `resumeWhenServerReturns` at work. `away`: the engine keeps failing, stalling and running its
+    /// clock with no server; none of that is playback state. `reloading`: the old session's failure
+    /// can still arrive, and the reload throws its own.
+    private enum ServerWait { case away, reloading }
+    private var serverWait: ServerWait?
     private var trackReloadQueued = false
     /// The picks a Plex transcode was started with, when Rivulet PUT them; seeds the HLS track ids.
     private var transcodeTrackIDs: TrackPicks?
@@ -2945,9 +2952,10 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] state in
-                guard let self else { return }
-                if case .failed = state, self.canFallBackToTranscodeAfterOriginalFailure {
-                    self.recoverFromOriginalFailure(reason: "aether_runtime_failure")
+                guard let self, self.serverWait != .away else { return }
+                if case .failed = state, self.serverWait == .reloading { return }
+                if case .failed = state, self.canWaitForServer {
+                    Task { await self.recoverFromEngineFailure(state) }
                     return
                 }
                 if (state == .playing || state == .loading), player.isBuffering {
@@ -2973,7 +2981,8 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         player.seekEvents
             .receive(on: DispatchQueue.main)
             .sink { [weak self] event in
-                guard let self else { return }
+                // With the server away these are the engine's own retries, not the viewer's place.
+                guard let self, self.serverWait != .away else { return }
                 if let time = self.seekHold.apply(event) {
                     self.currentTime = time
                 }
@@ -3111,6 +3120,10 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     func updateAetherTime(_ time: TimeInterval) {
         // Ignore pre-landing ticks so markers and the rail follow the accepted seek.
         guard !isSwappingItem, !seekHold.isHolding, !isReloadingStream, playbackState != .loading else { return }
+        if awaitsReloadedClock {
+            guard time > 0 else { return }
+            awaitsReloadedClock = false
+        }
         currentTime = time
         checkMarkers(at: time)
         tickReplayWindow(at: time)
@@ -4021,6 +4034,84 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
                 plan: activeStreamPlan, hasSwitched: hasSwitchedRoute, isLocal: false, isStacked: isStacked)
     }
 
+    /// A file that was playing can wait for its server. A stacked title resumes by part and is left out.
+    private var canWaitForServer: Bool {
+        aetherPlayer != nil && aetherLoadReturned && !isPlayingCinemaExtra && !isStacked && streamURL != nil
+    }
+
+    private func recoverFromEngineFailure(_ state: UniversalPlaybackState) async {
+        let stops = stopCount, generation = itemGeneration
+        if await resumeWhenServerReturns(reason: "aether_runtime_failure") { return }
+        guard stops == stopCount, generation == itemGeneration else { return }
+        if canFallBackToTranscodeAfterOriginalFailure {
+            recoverFromOriginalFailure(reason: "aether_runtime_failure")
+        } else {
+            updatePlaybackState(state)
+        }
+    }
+
+    /// True when the server is away and this took over: the picture and the place stay, and the file
+    /// plays on from there once the server is back. The item's one route switch is not spent on it.
+    private func resumeWhenServerReturns(reason: String) async -> Bool {
+        guard serverWait == nil else { return true }
+        guard canWaitForServer, let url = streamURL else { return false }
+        let headers = streamHeaders, player = aetherPlayer, stops = stopCount, generation = itemGeneration
+        guard await ServerReturnWait.isAway(url: url, headers: headers), stops == stopCount, generation == itemGeneration,
+              aetherPlayer === player, serverWait == nil else { return serverWait != nil }
+
+        let tracks = currentPlexTrackIDs()
+        serverWait = .away
+        cancelAetherStallWatchdog()
+        diagnostics.step("waiting_for_server", detail: reason)
+        DiagLog.notice(.playback, "Server away mid-play (\(reason)), waiting at \(Int(currentTime))s")
+        if playbackState != .paused { updatePlaybackState(.buffering) }
+        // The engine drops the picture when it gives up; a black screen has to say why.
+        showCompatibilityNotice(PlaybackNotice(title: String(localized: "Waiting for the Server"), symbol: "wifi.exclamationmark"),
+                                for: TimeInterval(ServerReturnWait.limit.components.seconds))
+        enqueueStreamWork { vm in
+            defer {
+                vm.serverWait = nil
+                vm.hideCompatibilityNotice()
+            }
+            var resumes = true
+            do {
+                try await ServerReturnWait.run {
+                    await ServerReturnWait.isAway(url: url, headers: headers)
+                } resume: {
+                    resumes = vm.aetherPlayer?.intendsToPlay ?? resumes
+                    DiagLog.notice(.playback, "Server is back, resuming at \(Int(vm.currentTime))s")
+                    vm.serverWait = .reloading
+                    do {
+                        try await vm.reloadOriginal(at: vm.currentTime, tracks: tracks,
+                                                    allowsHLSFallback: !vm.hasSwitchedRoute)
+                    } catch {
+                        // The server may have left again: back to waiting, not to the error screen.
+                        vm.serverWait = .away
+                        // A load turns play on; a viewer who had paused stays paused.
+                        if !resumes { vm.activePlayer_pause() }
+                        vm.updatePlaybackState(.buffering)
+                        throw error
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                vm.serverWait = nil
+                vm.errorMessage = nil
+                if resumes {
+                    vm.activePlayer_play()
+                } else {
+                    vm.activePlayer_pause()
+                    vm.updatePlaybackState(.paused)
+                }
+            } catch {
+                if isCancellationError(error) || Task.isCancelled { return }
+                let failure: Error = error is ServerReturnWait.GaveUp
+                    ? PlayerError.networkError("The server stopped answering") : error
+                vm.failPlayback(failure, event: "server_return_failed", reason: reason, player: "aether")
+            }
+        }
+        return true
+    }
+
     private func recoverFromOriginalFailure(reason: String) {
         hasAttemptedRivuletHLSFallback = true
         let time = playheadForReload
@@ -4165,6 +4256,7 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         audioTracks = []
         subtitleTracks = []
         aetherPlayer?.prepareForItemReplacement()
+        awaitsReloadedClock = time > 0
         try await startWithFallback(plan: plan, startTime: time)
     }
 
@@ -4710,12 +4802,12 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     }
 
     private func handleAetherBufferingChanged(_ buffering: Bool, player: AetherPlayer) {
-        guard aetherPlayer === player else { return }
+        guard aetherPlayer === player, serverWait != .away else { return }
 
         if buffering {
             updatePlaybackState(.buffering)
             startAetherStallWatchdog(for: player)
-        } else if playbackState == .buffering {
+        } else if playbackState == .buffering, !(serverWait == .reloading && player.playbackState.isFailed) {
             // Not a disarm: the watch ends itself once the clock moves, and the engine's
             // retries flap between waiting and paused without the clock moving (#572).
             updatePlaybackState(player.playbackState)
@@ -4766,11 +4858,16 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
                     self.aetherStallWatchdogTask = nil
                     return
                 case .kick:
+                    // Before the kick: it steps back, and a server that is away cannot answer it.
+                    if await self.resumeWhenServerReturns(reason: "aether_stalled") { return }
+                    guard !Task.isCancelled, self.aetherPlayer === player else { return }
                     let time = self.currentTime
                     self.logStuckPlayback("kick", at: time)
                     await player.seek(to: StallWatchdogPolicy.stallKickTarget(currentTime: time))
                     player.play()
                 case .giveUp:
+                    if await self.resumeWhenServerReturns(reason: "aether_stalled") { return }
+                    guard !Task.isCancelled, self.aetherPlayer === player else { return }
                     self.aetherStallWatchdogTask = nil
                     self.logStuckPlayback("give_up", at: self.currentTime)
                     if self.canFallBackToTranscodeAfterOriginalFailure {
@@ -4811,6 +4908,9 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         if WatchTogetherCoordinator.shared.seek(to: time, from: self) {
             // Back to back skips add up from this target until the relay's seek has begun.
             try? await Task.sleep(nanoseconds: 600_000_000)
+        } else if serverWait == .away {
+            // The reload starts there.
+            currentTime = time
         } else if let ap = aetherPlayer {
             await ap.seek(to: time, exact: exact)
         } else {
