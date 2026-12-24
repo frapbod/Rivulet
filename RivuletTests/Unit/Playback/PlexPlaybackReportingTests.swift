@@ -156,6 +156,26 @@ struct PlaybackReloadPositionTests {
         #expect(reports.timelines.last?.time == (startsFromZero ? "0" : "42000"))
     }
 
+    /// A file reloaded after its server came back says it plays before its clock leaves zero.
+    @Test func reloadedFileReportsItsPlaceUntilTheNewClockStarts() async throws {
+        let reports = Reports()
+        defer { reports.events.continuation.finish() }
+        let (vm, _) = makePlayer(reports)
+        defer { vm.stopPlayback() }
+        vm.updateAetherTime(42)
+        vm.updatePlaybackState(.playing)
+        vm.awaitsReloadedClock = true
+        vm.updatePlaybackState(.buffering)
+        vm.updateAetherTime(0)
+        vm.updatePlaybackState(.playing)
+        #expect(vm.currentTime == 42)
+        vm.updateAetherTime(42.5)
+        #expect(vm.currentTime == 42.5)
+        await vm.reportFinalProgress()
+        #expect(!reports.timelines.isEmpty)
+        #expect(reports.timelines.allSatisfy { $0.time != "0" })
+    }
+
     @Test(arguments: [false, true], [false, true])
     func foregroundReloadRetainsPositionUntilPlaybackResumes(_ paused: Bool, _ resume: Bool) async throws {
         let reports = Reports()
