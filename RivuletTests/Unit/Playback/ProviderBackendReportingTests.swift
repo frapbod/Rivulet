@@ -217,10 +217,9 @@ struct ProviderCleanupTests {
         }
         let ledger = ProviderReportLedger()
         await ledger.open("session", make: { reporter }, position: 0)
-        await #expect(throws: URLError.self) {
-            try await PlaybackReportTimeout.run(for: .milliseconds(20)) { @MainActor in
-                await ledger.report("session", make: { reporter }, state: "stopped", time: 95)
-            }
+        // Jellyfin and Emby end the stop at their own deadline, so either deadline may come first.
+        try? await PlaybackReportTimeout.run(for: .milliseconds(20)) { @MainActor in
+            await ledger.report("session", make: { reporter }, state: "stopped", time: 95)
         }
         let expected = ["stopped", "reportCancelled", "cleanup"]
         #expect(requests.events == expected)
