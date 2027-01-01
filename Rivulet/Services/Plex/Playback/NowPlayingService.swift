@@ -265,21 +265,24 @@ final class NowPlayingService: ObservableObject {
                                    subtitleId: viewModel.chosenSubtitleTrackId)
             }
             .store(in: &cancellables)
-        // Siri's "next episode": what Up Next would play. Added per attach so it never answers beside
-        // Music's target; on a movie or a known last episode the command is off.
+        // Siri's "skip intro" while Skip is offered, else "next episode": what Up Next would play. Added per
+        // attach so it never answers beside Music's target; on a movie or a known last episode with no Skip
+        // the command is off.
         nextTrackTarget = MPRemoteCommandCenter.shared().nextTrackCommand.addTarget { [weak viewModel] _ in
-            guard let viewModel, viewModel.hasNextItem else { return .noSuchContent }
-            Task { await viewModel.skipToNextItem() }
+            guard let viewModel, viewModel.takesNextTrack else { return .noSuchContent }
+            Task { await viewModel.nextTrack() }
             return .success
         }
-        // Next track follows whether anything may come after this item; a swap or a lookup can change that.
-        // Delivered a run-loop pass later, so `hasNextItem` reads the values after `@Published`'s willSet.
+        // Next track follows the Skip button and whether anything may come after this item; a swap or a lookup
+        // can change that. Delivered a run-loop pass later, so `takesNextTrack` reads the values after
+        // `@Published`'s willSet.
         viewModel.$nextEpisode.map { _ in () }
             .merge(with: viewModel.$itemGeneration.map { _ in () },
-                   viewModel.$nextEpisodeMissing.map { _ in () })
+                   viewModel.$nextEpisodeMissing.map { _ in () },
+                   viewModel.$showSkipButton.map { _ in () })
             .receive(on: RunLoop.main)
             .sink { [weak viewModel] in
-                MPRemoteCommandCenter.shared().nextTrackCommand.isEnabled = viewModel?.hasNextItem ?? false
+                MPRemoteCommandCenter.shared().nextTrackCommand.isEnabled = viewModel?.takesNextTrack ?? false
             }
             .store(in: &cancellables)
         selectTrack = { [weak viewModel] type, id in
@@ -525,8 +528,8 @@ final class NowPlayingService: ObservableObject {
     }
 
     /// The video's half of the one shared command center: skip and seek on,
-    /// Music's next/previous, shuffle and repeat off (next comes back on while an
-    /// item follows, for Siri's "next episode"). Asserted on every attach
+    /// Music's next/previous, shuffle and repeat off (next comes back on while Skip
+    /// is offered or an item follows, for Siri's "skip intro" and "next episode"). Asserted on every attach
     /// because `MusicNowPlayingBridge.claimRemoteCommands` flips them back
     /// whenever a song starts; set only once at init, a song played between
     /// two films left the second film with no skip buttons.

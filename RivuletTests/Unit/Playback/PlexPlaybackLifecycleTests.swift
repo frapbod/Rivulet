@@ -504,6 +504,56 @@ final class PlexPlaybackLifecycleTests: XCTestCase {
         XCTAssertTrue(vm.skipPillOwnsFocus)
     }
 
+    /// Siri sends "skip intro" as next track, and with Skip Intro on screen it played the next episode.
+    func testNextTrackPressesSkipUntilTheCredits() async throws {
+        let defaults = UserDefaults.standard
+        let keys = ["showSkipIntro", "autoSkipIntro", CreditsBehavior.storageKey]
+        let previous = keys.map { defaults.object(forKey: $0) }
+        defer { for (key, value) in zip(keys, previous) { defaults.set(value, forKey: key) } }
+        MarkerSkipMode.set(.manual, for: "intro")
+        CreditsBehavior.set(.skipButton)
+        let intro = PlexMarker(id: 1, type: "intro", startTimeOffset: 1000, endTimeOffset: 30000)
+        let credits = PlexMarker(id: 2, type: "credits", startTimeOffset: 90000, endTimeOffset: 100000)
+        let vm = try await player(Requests(), markers: [intro, credits], type: "episode")
+        defer { vm.stopPlayback() }
+
+        vm.checkMarkers(at: 10)
+        // The button fades after a while but is still offered.
+        vm.dismissSkipPill()
+        XCTAssertTrue(vm.nextTrackSkipsMarker)
+        let episode = vm.itemGeneration
+        await vm.nextTrack()
+        XCTAssertEqual(vm.itemGeneration, episode)
+        // Pressed, not just hidden: the same intro does not offer it again.
+        vm.checkMarkers(at: 12)
+        XCTAssertFalse(vm.showSkipButton)
+
+        // Past the intro and at Skip Credits the command is the next episode.
+        vm.checkMarkers(at: 40)
+        XCTAssertFalse(vm.nextTrackSkipsMarker)
+        vm.checkMarkers(at: 92)
+        XCTAssertEqual(vm.activeMarker?.id, credits.id)
+        XCTAssertFalse(vm.nextTrackSkipsMarker)
+    }
+
+    /// Nothing follows a movie, so next track is off there except while Skip is offered.
+    func testNextTrackIsOnForAMovieOnlyWhileSkipIsOffered() async throws {
+        let defaults = UserDefaults.standard
+        let keys = ["showSkipIntro", "autoSkipIntro"]
+        let previous = keys.map { defaults.object(forKey: $0) }
+        defer { for (key, value) in zip(keys, previous) { defaults.set(value, forKey: key) } }
+        MarkerSkipMode.set(.manual, for: "intro")
+        let intro = PlexMarker(id: 1, type: "intro", startTimeOffset: 1000, endTimeOffset: 30000)
+        let vm = try await player(Requests(), markers: [intro])
+        defer { vm.stopPlayback() }
+
+        XCTAssertFalse(vm.takesNextTrack)
+        vm.checkMarkers(at: 10)
+        XCTAssertTrue(vm.takesNextTrack)
+        vm.checkMarkers(at: 40)
+        XCTAssertFalse(vm.takesNextTrack)
+    }
+
     func testNonFinalCreditsOfferSkipWithoutStartingUpNext() async throws {
         let defaults = UserDefaults.standard
         let previous = defaults.object(forKey: CreditsBehavior.storageKey)
