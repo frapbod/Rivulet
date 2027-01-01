@@ -7408,6 +7408,25 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         return metadata.type == "episode" && !isPlayingCinemaExtra && !nextEpisodeMissing
     }
 
+    /// Siri sends "skip intro" as the next-track command, the same as "next episode". While Skip is
+    /// offered for an intro, recap or ad the command presses it; at the credits it stays the next episode.
+    var nextTrackSkipsMarker: Bool {
+        guard showSkipButton, !isPlayingCinemaExtra, let activeMarker else { return false }
+        return !activeMarker.isCredits
+    }
+
+    /// Whether the system's next-track command does anything now.
+    var takesNextTrack: Bool { nextTrackSkipsMarker || hasNextItem }
+
+    func nextTrack() async {
+        if nextTrackSkipsMarker {
+            DiagLog.notice(.playback, "[skip] next-track command pressed Skip (\(activeMarker?.type ?? "?"))")
+            await skipActiveMarker()
+        } else {
+            await skipToNextItem()
+        }
+    }
+
     /// Siri's "next episode" (the system's next-track command), from anywhere in the episode:
     /// plays what Up Next would, resolving it first when that hasn't happened yet. Before the
     /// credits the episode it leaves stays resumable, as a playlist pick does.
